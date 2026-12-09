@@ -1,49 +1,42 @@
-#!/usr/bin/env python3
-# coding: utf-8
-# @Author  : Xinhao Mei @CVSSP, University of Surrey
-# @E-mail  : x.mei@surrey.ac.uk
-
+"""Configuration for the interchangeable audio encoders."""
 
 from transformers import PretrainedConfig
 
+from models.encoder_specs import encoder_spec
+
 
 class AudioEncoderConfig(PretrainedConfig):
-    r"""
-    This is the configuration class to store the configuration of an Audio Encoder. It is used to instantiate an
-    an Audio Encoder according to the specified arguments, defining the model architecture.
-    The audio encoder can be a PANNs model or a HTSAT.
-    """
     model_type = "audio_encoder"
-    
-    def __init__(self,
-                 model_arch: str = "cnn",
-                 model_name: str = "Cnn10",
-                 pretrained: bool = True,
-                 freeze: bool = False,
-                 spec_augment: bool = True,
-                 audio_args: dict = None,
-                 **kwargs):
-        super(AudioEncoderConfig, self).__init__(**kwargs)
-        if model_arch not in ["cnn", "transformer", "EfficinetAT", "convnext"]:
-            raise ValueError(f"Not implemented model type: {model_arch}.")
-        if model_name not in ["dymn10_as", "dymn20_as", "Cnn10", "Cnn14", "ResNet38", "htsat", "convnext"]:
-            raise ValueError(f"Not implemented model: {model_name}.")
 
-
-        # hs = [768, 960, 768, 1024, 1024]
-        hs = [768]
+    def __init__(
+        self,
+        model_arch="dasheng",
+        model_name=None,
+        pretrained=True,
+        freeze=True,
+        checkpoint_path=None,
+        audio_args=None,
+        hidden_size=768,
+        seq_len=94,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        spec = encoder_spec(model_arch)
+        if not pretrained:
+            raise ValueError("Only pretrained CLAP, Dasheng and BEATs encoders are supported.")
+        if audio_args is not None and audio_args.get("sr") not in (None, spec["sample_rate"]):
+            raise ValueError(
+                f"{model_arch} requires {spec['sample_rate']} Hz audio; "
+                f"received {audio_args['sr']} Hz."
+            )
+        if hidden_size <= 0 or seq_len <= 0:
+            raise ValueError("hidden_size and seq_len must be positive.")
 
         self.model_arch = model_arch
-        self.model_name = model_name
+        self.model_name = model_name or spec["model_name"]
         self.pretrained = pretrained
         self.freeze = freeze
-        if model_arch == "cnn":
-            self.hidden_size = 1024
-        elif model_arch == "EfficinetAT":
-            self.hidden_size = 960
-        else:
-            self.hidden_size = sum(hs)
-        self.spec_augment = spec_augment
-        self.audio_args = audio_args
-        self.num_labels = 0
-        
+        self.checkpoint_path = checkpoint_path
+        self.sample_rate = spec["sample_rate"]
+        self.hidden_size = hidden_size
+        self.seq_len = seq_len

@@ -3,7 +3,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from pathlib import Path
 
 import pytorch_lightning as pl
 
@@ -19,10 +19,7 @@ from data_handling.aac_tokenizer import AACTokenizer
 from .token_encoder import TokenEncoder, Projection
 
 from tools.utils import decode_output
-from eval_metrics import evaluate_metrics
-
-
-token_path = "/home/feng/desktop/mutiset/WavCaps-master/captioning/settings/tokenizer.json"
+token_path = Path(__file__).resolve().parents[1] / "settings" / "tokenizer.json"
 
 class BartCaptionModel(pl.LightningModule):
 
@@ -31,8 +28,12 @@ class BartCaptionModel(pl.LightningModule):
 
         self.config = config
         # encoder
-        encoder_config = AudioEncoderConfig(**config["audio_encoder_args"],
-                                            audio_args=config["audio_args"])
+        encoder_config = AudioEncoderConfig(
+            **config["audio_encoder_args"],
+            audio_args=config["audio_args"],
+            hidden_size=config["token_encoder_args"]["hidden_size"],
+            seq_len=config["token_encoder_args"]["seq_len"],
+        )
         self.encoder = AudioEncoderModel(encoder_config)
         
 
@@ -44,9 +45,7 @@ class BartCaptionModel(pl.LightningModule):
         
         dropout_rate = 0.5
 
-        self.freeze_encoder = True
-        self.decoder_pretrained = False
-        self.pos_enhance = True
+        self.decoder_pretrained = config["text_decoder_args"].get("pretrained", False)
 
         self.token_proj = Projection(2*config['token_encoder_args']['hidden_size'], config['text_decoder_args']['hidden_size'], dropout_rate=dropout_rate)
         self.token_encoder = TokenEncoder(config)
@@ -61,14 +60,12 @@ class BartCaptionModel(pl.LightningModule):
             self.decoder = BartForConditionalGeneration.from_pretrained(decoder_name)
         else:
             print("Use Transformer")
-            self.tokenizer = AACTokenizer().from_file(token_path)
+            tokenizer_file = config["text_decoder_args"].get("tokenizer_path") or token_path
+            self.tokenizer = AACTokenizer.from_file(tokenizer_file)
             self.vocab_size = self.tokenizer.get_vocab_size()
             self.decoder = BartForConditionalGeneration(self.config_Small(decoder_name)) # Samll, Base
         
         self.decoder.model.encoder = None
-
-        if self.freeze_encoder:
-            freeze(self.encoder)
 
         if self.freeze_token_encoder:
             freeze(self.token_encoder)
@@ -81,14 +78,8 @@ class BartCaptionModel(pl.LightningModule):
         
         self.validation_step_outputs = []
 
-    def forward_encoder(self, audios):
-        if self.freeze_encoder:
-            self.encoder.eval()
-        outputs = self.encoder(audios).last_hidden_state["frame_embeddings"]
-        encoder_outputs = torch.mean(outputs, dim=1).squeeze()
-        if encoder_outputs.shape[1] != 94:
-            encoder_outputs = F.interpolate(encoder_outputs.permute(0, 2, 1), size=94, mode='linear').permute(0, 2, 1)
-        return encoder_outputs
+    def forward_encoder(self, audios, audio_lengths=None):
+        return self.encoder(audios, lengths=audio_lengths)
 
     def forward_token_encoder(self, encoder_outputs, training=False):
         if self.freeze_token_encoder:
@@ -134,7 +125,6 @@ class BartCaptionModel(pl.LightningModule):
             decoder_inputs_embeds=decoder_inputs_embeds,
             encoder_outputs=(encoder_outputs,),
             return_dict=True,
-            pos_enhance=self.pos_enhance
         )
         
         lm_logits = decoder_outputs["logits"]
@@ -143,11 +133,8 @@ class BartCaptionModel(pl.LightningModule):
             
         return loss
 
-    def forward(self, audios, specs, captions):
-        audio_embs = self.forward_encoder(audios)
-        if audio_embs.shape[1] != 94:
-                audio_embs = F.interpolate(audio_embs.permute(0, 2, 1), size=94, mode='linear').permute(0, 2, 1)
-        
+    def forward(self, audios, specs, captions, audio_lengths=None):
+        audio_embs = self.forward_encoder(audios, audio_lengths)
 
         token_encoder_emb, _ = self.forward_token_encoder(encoder_outputs=audio_embs, training=True) # 2 proj
         token_encoder_emb = torch.cat((token_encoder_emb, audio_embs), dim=2)
@@ -161,19 +148,21 @@ class BartCaptionModel(pl.LightningModule):
         return loss
 
     def training_step(self, batch, batch_idx, dataloader_idx=None):
-        audios, specs, captions, names = batch
+        audios, specs, captions, names, audio_lengths = batch
         if audios is None or captions is None:
             return
-        loss = self.forward(audios, specs, captions)
+        loss = self.forward(audios, specs, captions, audio_lengths)
         return loss
 
    
     def validation_step(self, batch, batch_idx):
-        audios, gt_captions, names = batch
+        audios, gt_captions, names, audio_lengths = batch
+        if audios is None:
+            return
         pred_captions = []
         
         for beamsize in range(2, 5):
-            output = self.generate(audios=audios, num_beams=beamsize)
+            output = self.generate(audios=audios, audio_lengths=audio_lengths, num_beams=beamsize)
             pred_captions.append(output)
 
         res = {'pred_captions': pred_captions, 'gt_captions': gt_captions, 'names': names}
@@ -181,6 +170,12 @@ class BartCaptionModel(pl.LightningModule):
 
     def on_validation_epoch_end(self):
         outputs = self.validation_step_outputs
+        if not outputs:
+            raise RuntimeError(
+                "No valid validation audio was loaded; check the dataset paths and files."
+            )
+
+        from eval_metrics import evaluate_metrics
 
         pred_captions_2 = []
         pred_captions_3 = []
@@ -225,6 +220,7 @@ class BartCaptionModel(pl.LightningModule):
 
     def generate(self,
                  audios,
+                 audio_lengths=None,
                  use_nucleus_sampling=False,
                  num_beams=3,
                  max_length=30,
@@ -233,7 +229,7 @@ class BartCaptionModel(pl.LightningModule):
                  repetition_penalty=1.0,
                  ):
         # noise
-        audio_embs = self.forward_encoder(audios)
+        audio_embs = self.forward_encoder(audios, audio_lengths)
         token_encoder_emb, _ = self.forward_token_encoder(audio_embs, training=False) # 2 proj
         encoder_outputs = torch.cat((token_encoder_emb, audio_embs), dim=2)
         # proj
@@ -254,7 +250,6 @@ class BartCaptionModel(pl.LightningModule):
                 input_ids=None,
                 attention_mask=None,
                 decoder_input_ids=None,
-                pos_enhance=self.pos_enhance,
                 decoder_inputs_embeds=decoder_inputs_embeds,
                 decoder_attention_mask=decoder_attention_mask,
                 encoder_outputs=encoder_outputs,
@@ -268,7 +263,6 @@ class BartCaptionModel(pl.LightningModule):
             outputs = self.decoder.generate(input_ids=None,
                                             attention_mask=None,
                                             decoder_input_ids=None,
-                                            pos_enhance=self.pos_enhance,
                                             decoder_attention_mask=decoder_attention_mask,
                                             encoder_outputs=encoder_outputs,
                                             head_mask=None,

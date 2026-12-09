@@ -9,7 +9,7 @@ from data_handling.text_transform import text_preprocess
 import json
 
 
-def resample(audio_path, expect_sr):
+def resample(audio_path, expect_sr, random_crop=True):
     orig_sr = librosa.get_samplerate(audio_path)
     orig_time = librosa.get_duration(path=audio_path)
 
@@ -19,7 +19,10 @@ def resample(audio_path, expect_sr):
         raise ValueError
 
     if segment_seconds < orig_time:
-        segment_start_time = random.randint(0, int(orig_time - segment_seconds))
+        if random_crop:
+            segment_start_time = random.randint(0, int(orig_time - segment_seconds))
+        else:
+            segment_start_time = (orig_time - segment_seconds) / 2
         orig_seg_start_sample = round(segment_start_time * orig_sr)
         orig_seg_samples = round(segment_seconds * orig_sr)
     else:
@@ -35,8 +38,8 @@ def resample(audio_path, expect_sr):
     except RuntimeError:
         raise ValueError
 
-    # (channel, time)
-    audio = audio[0, :]
+    # All three encoders expect a mono waveform.
+    audio = audio.mean(dim=0)
 
     if orig_sr != expect_sr:
         audio = librosa.resample(audio.numpy(), orig_sr=orig_sr, target_sr=expect_sr, res_type="fft")
@@ -159,7 +162,7 @@ class AudioCaptionDataset(Dataset):
             return None, None, None, None
         
         try:
-            audio = resample(wav_path, self.expect_sr)
+            audio = resample(wav_path, self.expect_sr, random_crop=self.split == 'train')
         except ValueError:
             # 当文件损坏时会产生ValueError异常
             return None, None, None, None

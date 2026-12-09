@@ -1,128 +1,121 @@
-from ruamel.yaml import YAML
-from data_handling.captionmodule import Data_iter # use csv, diff
-import torch
-from models.new_bart_token_enc import BartCaptionModel # 无 info_nce
+"""Train or validate the captioner with CLAP, Dasheng or BEATs audio features."""
 
-from tools.utils import setup_seed
+import argparse
 from pathlib import Path
 
 import pytorch_lightning as pl
-from pytorch_lightning.callbacks import ModelCheckpoint
-from pytorch_lightning.callbacks.early_stopping import EarlyStopping
+import torch
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.loggers import CSVLogger
-from pytorch_lightning.strategies import DDPStrategy
+from ruamel.yaml import YAML
 
-model_path = "/home/feng/desktop/WavCaps-master/captioning/outputs/backup/fusion_cat2_Small_cl_new_4_lr_8e-06_batch_8_seed_42/models/best_model_spider.pt"
-checkpoint_path = ''
+from data_handling.captionmodule import Data_iter
+from models.encoder_specs import ENCODER_SPECS, encoder_spec, resolve_audio_args
+from models.new_bart_token_enc import BartCaptionModel
 
+
+def load_initial_weights(model, path):
+    """Warm-start the captioner without copying an old encoder's parameters."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    source = checkpoint.get("model", checkpoint.get("state_dict", checkpoint))
+    target = model.state_dict()
+    compatible = {}
+    for name, value in source.items():
+        name = name.removeprefix("module.")
+        if (not name.startswith("encoder.") and name in target
+                and torch.is_tensor(value) and target[name].shape == value.shape):
+            compatible[name] = value
+    if not compatible:
+        raise ValueError(f"No compatible non-encoder parameters found in {path}.")
+    missing, unexpected = model.load_state_dict(compatible, strict=False)
+    print(
+        f"Loaded {len(compatible)} compatible non-encoder tensors from {path}; "
+        f"left {len(missing)} model tensors initialized normally."
+    )
+    if unexpected:
+        raise RuntimeError(f"Unexpected checkpoint keys: {unexpected}")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="settings/settings.yaml")
+    parser.add_argument("--mode", choices=("train", "validate"), default="train")
+    parser.add_argument("--encoder", choices=tuple(ENCODER_SPECS))
+    parser.add_argument("--encoder-model", help="Hugging Face model id or local model directory")
+    parser.add_argument("--beats-checkpoint", help="Official BEATs pre-trained .pt checkpoint")
+    parser.add_argument("--checkpoint", help="Resume/validate a same-encoder Lightning .ckpt")
+    parser.add_argument("--init-weights", help="Warm-start non-encoder weights from an older .pt/.ckpt")
+    args = parser.parse_args()
+    if args.checkpoint and args.init_weights:
+        parser.error("--checkpoint and --init-weights cannot be combined")
+    if args.mode == "validate" and not (args.checkpoint or args.init_weights):
+        parser.error("validation requires --checkpoint or --init-weights")
+    return args
 
 
 def main():
+    args = parse_args()
+    with open(args.config, "r") as stream:
+        config = YAML(typ="safe", pure=True).load(stream)
 
-    with open('settings/settings.yaml', 'r') as f:
-        yaml = YAML(typ='safe', pure=True)
-        config = yaml.load(f)
+    encoder_args = config["audio_encoder_args"]
+    if args.encoder:
+        encoder_args["model_arch"] = args.encoder
+        encoder_args["model_name"] = encoder_spec(args.encoder)["model_name"]
+    if args.encoder_model:
+        encoder_args["model_name"] = args.encoder_model
+    if args.beats_checkpoint:
+        encoder_args["checkpoint_path"] = args.beats_checkpoint
+    config["audio_args"] = resolve_audio_args(config)
 
-    folder_name = '{}_lr_{}_batch_{}_seed_{}'.format(config['exp_name'],
-                                            config['optim_args']['lr'],
-                                            config['data_args']['batch_size'],
-                                            config['seed'])
-
-    log_output_dir = Path('outputs', folder_name, 'logging')
-    model_output_dir = Path('outputs', folder_name, 'models')
-    log_output_dir.mkdir(parents=True, exist_ok=True)
-    model_output_dir.mkdir(parents=True, exist_ok=True)
-
-    setup_seed(config['seed'])
-
-    data_iter = Data_iter(config)
-    train_loader = data_iter.train_dataloader()
-    val_loader = data_iter.val_dataloader()
-
-    config['optim_args']['data_size'] = len(train_loader)
-
-    if checkpoint_path != '':
-        model = BartCaptionModel.load_from_checkpoint(checkpoint_path=checkpoint_path, config=config)
-    else:
-        model = BartCaptionModel(config)
-
-        if model_path != '':
-            checkpoint = torch.load(model_path)['model']
-            model_dict = model.state_dict()
-            for k in model_dict.keys():
-                model_dict[k] = checkpoint[k]
-            model.load_state_dict(model_dict)
-
-
-    checkpoint_callback = ModelCheckpoint(
-        dirpath=model_output_dir,
-        filename='{epoch:02d}-{spider:.4f}',
-        monitor='spider',
-        save_top_k=2,
-        mode='max',
-        every_n_epochs=1,
-        save_on_train_epoch_end=True,
-        verbose=True
+    pl.seed_everything(config["seed"], workers=True)
+    folder_name = (
+        f"{config['exp_name']}_{encoder_args['model_arch']}_"
+        f"lr_{config['optim_args']['lr']}_"
+        f"batch_{config['data_args']['batch_size']}_seed_{config['seed']}"
     )
-
-    earlyStopping_callback = EarlyStopping(
-        monitor="spider", 
-        min_delta=0.00, 
-        patience=10, 
-        verbose=False, 
-        mode="max"
-    )
-
-    logger = CSVLogger(log_output_dir, name=config['exp_name'])
-
-    trainer = pl.Trainer(max_epochs=50, devices=[0, 1, 2, 3, 4], num_sanity_val_steps=0, callbacks=[checkpoint_callback, earlyStopping_callback], logger=logger)
-    trainer.fit(model=model, train_dataloaders=train_loader, val_dataloaders=val_loader)
-
-test_path = "/home/feng/desktop/WavCaps-master/captioning/outputs/backup/fusion_cat2_Small_cl_new_4_lr_8e-06_batch_8_seed_42/models/best_model_spider.pt"
-# test_path = ''
-test_checkpoint_path = ''
-# test_checkpoint_path = '/home/feng/desktop/mutiset/WavCaps-master/captioning/outputs/mutiset_clotho_or_3_lr_4e-06_batch_8_seed_42/models/epoch=00-spider=0.3242.ckpt'
-# test_checkpoint_path = '/home/feng/desktop/mutiset/WavCaps-master/captioning/outputs/mutiset_clotho_or_3_lr_4e-06_batch_8_seed_42/models/epoch=01-spider=0.3203.ckpt'
-# test_checkpoint_path = '/home/feng/desktop/mutiset/WavCaps-master/captioning/outputs/backup1/mutiset_clotho_3_lr_1e-05_batch_64_seed_7588/models/epoch=03-spider=0.3392.ckpt'
-
-def test():
-    with open('settings/settings.yaml', 'r') as f:
-        yaml = YAML(typ='safe', pure=True)
-        config = yaml.load(f)
-
-    folder_name = '{}_lr_{}_batch_{}_seed_{}'.format(config['exp_name'],
-                                            config['optim_args']['lr'],
-                                            config['data_args']['batch_size'],
-                                            config['seed'])
-
-    log_output_dir = Path('outputs', folder_name, 'test_logging')
-    log_output_dir.mkdir(parents=True, exist_ok=True)
-
-    setup_seed(config['seed'])
-
+    output_dir = Path("outputs") / folder_name
+    log_dir = output_dir / ("logging" if args.mode == "train" else "validation")
+    log_dir.mkdir(parents=True, exist_ok=True)
     data_iter = Data_iter(config)
-    val_loader = data_iter.val_dataloader()
-
+    if args.mode == "train":
+        train_loader = data_iter.train_dataloader()
+        config["optim_args"]["data_size"] = len(train_loader)
     model = BartCaptionModel(config)
+    if args.init_weights:
+        load_initial_weights(model, args.init_weights)
 
-    if test_path != "":
-        checkpoint = torch.load(test_path)['model']
-        model_dict = model.state_dict()
-        for k in model_dict.keys():
-            model_dict[k] = checkpoint[k]
-        model.load_state_dict(model_dict)
-
-    test_logger = CSVLogger(log_output_dir, name=config['exp_name'])
-
-    if test_checkpoint_path == '':
-        trainer = pl.Trainer(devices=[0], num_sanity_val_steps=0, logger=test_logger)
+    training = config.get("training", {})
+    trainer_options = {
+        "accelerator": training.get("accelerator", "auto"),
+        "devices": training.get("devices", 1),
+        "precision": training.get("precision", "32-true"),
+        "num_sanity_val_steps": 0,
+        "logger": CSVLogger(log_dir, name=config["exp_name"]),
+    }
+    if args.mode == "train":
+        models_dir = output_dir / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        trainer_options.update({
+            "max_epochs": training["epochs"],
+            "callbacks": [
+                ModelCheckpoint(
+                    dirpath=models_dir, filename="{epoch:02d}-{spider:.4f}",
+                    monitor="spider", save_top_k=2, mode="max",
+                ),
+                EarlyStopping(monitor="spider", patience=10, mode="max"),
+            ],
+        })
+        trainer = pl.Trainer(**trainer_options)
+        trainer.fit(
+            model, train_dataloaders=train_loader,
+            val_dataloaders=data_iter.val_dataloader(),
+            ckpt_path=args.checkpoint,
+        )
     else:
-        trainer = pl.Trainer(checkpoint_path=test_checkpoint_path, devices=0, num_sanity_val_steps=0, logger=test_logger)
+        trainer = pl.Trainer(**trainer_options)
+        trainer.validate(model, dataloaders=data_iter.val_dataloader(), ckpt_path=args.checkpoint)
 
-    trainer.validate(model, val_loader)
 
-
-if __name__ == '__main__':
-    # main()
-    test()
-
+if __name__ == "__main__":
+    main()

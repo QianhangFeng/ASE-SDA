@@ -27,7 +27,7 @@ class TokenEncoder(nn.Module):
             torch.zeros(1, config['token_encoder_args']['seq_len'], self.hidden_size)
         )
 
-        self.query_proj = Projection(2*768, config['token_encoder_args']['hidden_size'])
+        self.query_proj = Projection(2*self.hidden_size, self.hidden_size)
 
     @property
     def device(self):
@@ -37,7 +37,9 @@ class TokenEncoder(nn.Module):
         repeated_query_tokens = self.query_tokens.repeat(encoder_outputs.shape[0], 1, 1)
         encoder_outputs = torch.cat((repeated_query_tokens, encoder_outputs), dim=2)
 
-        encoder_outputs, mixdict = self.query_proj(encoder_outputs, mix_up=training)
+        encoder_outputs, mixdict = self.query_proj(
+            encoder_outputs, mix_up=training and encoder_outputs.shape[0] > 1
+        )
 
         encoder_outputs = self.token_encoder(
             input_ids=None,
@@ -46,7 +48,6 @@ class TokenEncoder(nn.Module):
             inputs_embeds=encoder_outputs,
             output_attentions=None,
             output_hidden_states=None,
-            pos_enhance=True,
             return_dict=True
         )
         return encoder_outputs.last_hidden_state, mixdict
@@ -74,6 +75,7 @@ class Projection(torch.nn.Module):
         if mix_up:
             x, mixup_dict = randperm_audio(x)
         if specs is not None:
+            specs = specs.to(device=x.device, dtype=x.dtype)
             specs = torch.cat((specs, specs), dim=2)
             x = x + specs
 
@@ -133,4 +135,3 @@ def sample_lambda(alpha: float | Tensor,
         lbd = torch.max(lbd, 1.0 - lbd)
     lbd = max(lbd, 1.0 - lbd)
     return lbd
-

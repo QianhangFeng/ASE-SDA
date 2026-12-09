@@ -3,7 +3,7 @@ device: "cuda:0" # watch -n 0.5 nvidia-smi
 seed: 42
 
 audio_args:
-  sr: 32000
+  sr: null # selected automatically: CLAP 48000 Hz; Dasheng/BEATs 16000 Hz
   n_fft: 1024
   hop_length: 320
   f_min: 50
@@ -37,16 +37,18 @@ data_args:
   dataset: "Clotho"
   fn_train: True
   batch_size: 8
+  val_batch_size: 8
   num_workers: 8
+  use_spec: false
   total_size: 7464
 
 
 audio_encoder_args:
-  model_arch: "convnext" # EfficinetAT, cnn, CED, convnext
-  model_name: "convnext" # dymn10_as, Cnn14, mispeech/ced-base, convnext
+  model_arch: "dasheng" # clap | dasheng | beats
+  model_name: null # selected from model_arch, or set a trusted local/HF model
   pretrained: true
-  freeze: false
-  spec_augment: true
+  freeze: true # freezes pretrained backbone; any width adapter remains trainable
+  checkpoint_path: null # required for beats (official pre-trained .pt)
 
 token_encoder_args:
   hidden_size: 768 # 768

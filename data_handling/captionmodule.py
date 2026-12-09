@@ -10,28 +10,34 @@ import os
 from torch.utils.data import Dataset
 from data_handling.text_transform import text_preprocess
 import json
+from functools import partial
+from pathlib import Path
+
+from models.encoder_specs import resolve_audio_args
 
 class Data_iter(pl.LightningDataModule):
     def __init__(self, config: dict):
         super(Data_iter, self).__init__()
 
         self.config = config
+        self.audio_config = resolve_audio_args(config)
 
         self.fn_train=config['data_args']['fn_train']
 
         self.batch_size = config["data_args"]["batch_size"]
         self.num_workers = config["data_args"]["num_workers"]
+        self.val_batch_size = config["data_args"].get("val_batch_size", 64)
 
     def train_dataloader(self):
         dataset = Total_dataset(self.config, self.fn_train)
         return self.get_train_dataloader(dataset)
   
     def val_dataloader(self):
-        dataset = AudioCaptionDataset(self.config["audio_args"], 'Clotho', split='test')
+        dataset = AudioCaptionDataset(self.audio_config, 'Clotho', split='test')
         return self.get_test_dataloader(dataset)
     
     def test_dataloader(self):
-        dataset = AudioCaptionDataset(self.config["audio_args"], 'Clotho', split='test')
+        dataset = AudioCaptionDataset(self.audio_config, 'Clotho', split='test')
         return self.get_test_dataloader(dataset)
 
     def get_train_dataloader(self, data_set, is_distributed=False, num_tasks=0, global_rank=0):
@@ -50,14 +56,20 @@ class Data_iter(pl.LightningDataModule):
             pin_memory=True,
             sampler=sampler,
             shuffle=shuffle,
-            collate_fn=train_collate_fn,
+            collate_fn=partial(
+                train_collate_fn,
+                audio_config=self.audio_config,
+                use_spec=self.config["data_args"].get("use_spec", False),
+                seq_len=self.config["token_encoder_args"]["seq_len"],
+                hidden_size=self.config["token_encoder_args"]["hidden_size"],
+            ),
             drop_last=True
         )
 
 
     def get_test_dataloader(self, data_set):
         return DataLoader(data_set,
-                          batch_size=64,
+                          batch_size=self.val_batch_size,
                           num_workers=self.num_workers,
                           pin_memory=True,
                           sampler=None,
@@ -69,48 +81,47 @@ class Data_iter(pl.LightningDataModule):
 add_ac = False
 add_wc = False
 
-useSpec = False # 2个
-
 class Total_dataset(Dataset):
     def __init__(self, config: dict, fn_train: bool = False):
         super(Total_dataset, self).__init__()
 
         self.train_dataset_list = []
-        self.expect_sr = config["audio_args"]['sr']
+        audio_config = resolve_audio_args(config)
+        self.expect_sr = audio_config['sr']
 
         if fn_train:
             if add_ac:
-                self.train_dataset_list.append(AudioCaptionDataset(config["audio_args"],
+                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                         'AudioCaps',
                                                         split='train'))
-                self.train_dataset_list.append(AudioCaptionDataset(config['audio_args'],
+                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                         'AudioCaps',
                                                         split='val'))
-                self.train_dataset_list.append(AudioCaptionDataset(config['audio_args'],
+                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                         'AudioCaps',
                                                         split='test'))
             if add_wc:
-                self.train_dataset_list.append(AudioCaptionDataset(config["audio_args"],
+                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                         'WavCaps',
                                                         sub_set='AudioSet',
                                                         split='train'))
-                self.train_dataset_list.append(AudioCaptionDataset(config["audio_args"],
+                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                         'WavCaps',
                                                         sub_set='BBC',
                                                         split='train'))
-                self.train_dataset_list.append(AudioCaptionDataset(config["audio_args"],
+                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                         'WavCaps',
                                                         sub_set='FreeSound',
                                                         split='train'))
-                self.train_dataset_list.append(AudioCaptionDataset(config["audio_args"],
+                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                         'WavCaps',
                                                         sub_set='SoundBible',
                                                         split='train'))
             
-        self.train_dataset_list.append(AudioCaptionDataset(config["audio_args"],
+        self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                 'Clotho',
                                                 split='train'))
-        self.train_dataset_list.append(AudioCaptionDataset(config["audio_args"],
+        self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                 'Clotho',
                                                 split='val'))
         
@@ -119,7 +130,10 @@ class Total_dataset(Dataset):
         self.captions = []
 
         self.blacklist = set()
-        with open('/home/feng/desktop/mutiset/WavCaps-master/captioning/settings/blacklist.json', 'r') as file:
+        blacklist_path = config["data_args"].get("blacklist_path")
+        if blacklist_path is None:
+            blacklist_path = Path(__file__).resolve().parents[1] / "settings" / "blacklist.json"
+        with open(blacklist_path, 'r') as file:
             self.blacklist = set(json.load(file))
         
         count = 0
@@ -161,12 +175,12 @@ class Total_dataset(Dataset):
 
         return audio, caption, audio_name, len(audio)
 
-def train_collate_fn(batch):
+def train_collate_fn(batch, audio_config=None, use_spec=False, seq_len=94, hidden_size=768):
     if isinstance(batch, list):
         batch = [(audio, caption, audio_name, lens) for (audio, caption, audio_name, lens) in
                  batch if audio is not None]
     if not batch:
-        return None, None, None, None
+        return None, None, None, None, None
 
     audios = [i[0] for i in batch]
     lens = [i[-1] for i in batch]
@@ -176,21 +190,33 @@ def train_collate_fn(batch):
 
     audio_arr = np.array(audio_list)
 
-    if useSpec:
-        specs = librosa.feature.melspectrogram(y=audio_arr, sr = 32000, n_fft=1024, n_mels = 64, hop_length=320, fmax=14000, fmin=50)
+    if use_spec:
+        if audio_config is None:
+            raise ValueError("audio_config is required when use_spec is true.")
+        sample_rate = audio_config["sr"]
+        specs = librosa.feature.melspectrogram(
+            y=audio_arr, sr=sample_rate,
+            n_fft=audio_config["n_fft"], n_mels=audio_config["n_mels"],
+            hop_length=audio_config["hop_length"],
+            fmax=min(audio_config["f_max"], sample_rate / 2),
+            fmin=audio_config["f_min"],
+        )
         specs = torch.from_numpy(specs)
-        if specs.shape[2] != 768:
-            specs = F.interpolate(specs, size=768, mode='linear')
-        if specs.shape[1] != 94:
-            specs = F.interpolate(specs.permute(0, 2, 1), size=94, mode='linear').permute(0, 2, 1)
+        if specs.shape[2] != hidden_size:
+            specs = F.interpolate(specs, size=hidden_size, mode='linear')
+        if specs.shape[1] != seq_len:
+            specs = F.interpolate(specs.permute(0, 2, 1), size=seq_len, mode='linear').permute(0, 2, 1)
     else:
         specs = None
     
     audio_arr = torch.from_numpy(audio_arr)
 
-    return audio_arr, specs, caption_list, audio_name_list
+    return audio_arr, specs, caption_list, audio_name_list, torch.tensor(lens)
 
 def val_collate_fn(batch):
+    batch = [item for item in batch if item[0] is not None]
+    if not batch:
+        return None, None, None, None
     audios = [i[0] for i in batch]
     lens = [i[-1] for i in batch]
     audio_list = pad(audios, lens)
@@ -199,7 +225,7 @@ def val_collate_fn(batch):
 
     audio_arr = torch.from_numpy(np.array(audio_list))
 
-    return audio_arr, caption_list, audio_name_list
+    return audio_arr, caption_list, audio_name_list, torch.tensor(lens)
 
 def _get_sampler(dataset,
                  shuffle,
