@@ -118,10 +118,36 @@ class AudioPreprocessor:
         return prepared
 
 
+class SpecExtractor:
+    """Mel spectrogram for the paper's spectrogram-noise augmentation.
+
+    Same settings as the original librosa call (64 mels, power spectrogram, no log), with the
+    window and hop scaled from 32 kHz to the encoder's sample rate so each frame still covers
+    32 ms with a 10 ms hop.
+    """
+
+    def __init__(self, audio_args):
+        sample_rate = audio_args["sr"]
+        self.transform = torchaudio.transforms.MelSpectrogram(
+            sample_rate=sample_rate,
+            n_fft=int(round(1024 * sample_rate / 32000)),
+            hop_length=sample_rate // 100,
+            n_mels=audio_args.get("n_mels", 64),
+            f_min=audio_args.get("f_min", 50),
+            f_max=min(audio_args.get("f_max", 14000), sample_rate / 2),
+            power=2.0,
+        )
+
+    def __call__(self, waveform):
+        return self.transform(waveform)  # [n_mels, frames]
+
+
 class AudioCollator:
-    def __init__(self, config, preprocessor=None):
+    def __init__(self, config, preprocessor=None, with_specs=False):
         self.config = config
         self.preprocessor = preprocessor
+        # Training batches only: also return mel spectrograms for spectrogram noise.
+        self.spec_extractor = SpecExtractor(config["audio_args"]) if with_specs else None
 
     def __call__(self, batch):
         valid_batch = [item for item in batch if item[0] is not None]
@@ -131,7 +157,7 @@ class AudioCollator:
             self.preprocessor = AudioPreprocessor(self.config)
 
         windows, owners, valid_units, sample_keys = [], [], [], []
-        captions, names = [], []
+        captions, names, specs = [], [], []
         seen_keys = set()
         for owner, (waveform, caption, name, _) in enumerate(valid_batch):
             waveform = torch.as_tensor(waveform, dtype=torch.float32)
@@ -139,6 +165,8 @@ class AudioCollator:
             sample_keys.append(sample_key)
             captions.append(caption)
             names.append(name)
+            if self.spec_extractor is not None:
+                specs.append(self.spec_extractor(waveform))
             if sample_key in seen_keys:
                 continue
             seen_keys.add(sample_key)
@@ -172,4 +200,10 @@ class AudioCollator:
             "preprocess_fingerprint": self.preprocessor.fingerprint,
             "window_size": self.preprocessor.window_size,
         }
+        if self.spec_extractor is not None:
+            spec_lengths = [spec.shape[1] for spec in specs]
+            audio_batch["specs"] = torch.stack([
+                F.pad(spec, (0, max(spec_lengths) - spec.shape[1])) for spec in specs
+            ])  # [batch, n_mels, max_frames]
+            audio_batch["spec_lengths"] = spec_lengths
         return audio_batch, captions, names

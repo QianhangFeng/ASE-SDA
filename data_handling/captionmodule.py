@@ -16,11 +16,13 @@ class Data_iter(pl.LightningDataModule):
         super(Data_iter, self).__init__()
 
         self.config = config
-        if config["data_args"].get("use_spec", False):
-            raise ValueError("The fixed-length use_spec fusion path is not supported.")
         self.audio_config = resolve_audio_args(config)
         self.config["audio_args"] = self.audio_config
         self.collator = AudioCollator(self.config)
+        # Spectrogram noise is a training-only augmentation, so only training batches carry specs.
+        self.train_collator = AudioCollator(
+            self.config, with_specs=config["data_args"].get("use_spec", False)
+        )
 
         self.fn_train=config['data_args']['fn_train']
 
@@ -57,7 +59,7 @@ class Data_iter(pl.LightningDataModule):
             pin_memory=True,
             sampler=sampler,
             shuffle=shuffle,
-            collate_fn=self.collator,
+            collate_fn=self.train_collator,
             drop_last=True
         )
 

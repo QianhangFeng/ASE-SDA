@@ -43,6 +43,8 @@ data_args:
   dataset: "Clotho"
   fn_train: True
   mixup: true         # paper's asymmetric mixup on the semantic branch input (training only)
+  use_spec: true      # paper's spectrogram noise, added before the final projection (training only)
+  spec_layout: freq_as_tokens   # freq_as_tokens (original code) | time_as_tokens
   batch_size: 8
   val_batch_size: 8
   num_workers: 8

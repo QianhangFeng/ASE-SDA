@@ -18,7 +18,7 @@ from models.audio_encoder import AudioEncoderModel
 from data_handling.aac_tokenizer import AACTokenizer
 from .token_encoder import TokenEncoder, Projection
 from .qformer_encoder import QFormerEncoder
-from .augment import mask_aware_mixup
+from .augment import mask_aware_mixup, resize_spec
 
 from tools.utils import decode_output
 token_path = Path(__file__).resolve().parents[1] / "settings" / "tokenizer.json"
@@ -49,6 +49,9 @@ class BartCaptionModel(pl.LightningModule):
         # Paper's mixup: blend each clip's tokens with another clip in the batch (training only).
         # Applied to the semantic branch's input only; the raw audio tokens stay clean.
         self.use_mixup = config.get("data_args", {}).get("mixup", False)
+        # Paper's spectrogram noise: added to the audio tokens before the final projection
+        # (training only; batches carry "specs" only when data_args.use_spec is true).
+        self.spec_layout = config.get("data_args", {}).get("spec_layout", "freq_as_tokens")
 
         token_args = config['token_encoder_args']
         hidden_size = token_args['hidden_size']
@@ -156,12 +159,18 @@ class BartCaptionModel(pl.LightningModule):
         audio_embs, attention_mask = self.forward_encoder(audio_batch)
         if self.token_encoder_type == 'qformer':
             return self.encode_audio_qformer(audio_batch, audio_embs, attention_mask, training)
+        audio_mask = attention_mask  # each clip's own tokens (before mixup widens the mask)
         token_input, token_mask = audio_embs, attention_mask
         if training and self.use_mixup:
             token_input, token_mask, _ = mask_aware_mixup(audio_embs, attention_mask)
             attention_mask = token_mask  # positions only the partner clip has are valid too
         token_embs = self.forward_token_encoder(token_input, token_mask)
         combined = torch.cat((token_embs, audio_embs), dim=-1)
+        if training:
+            spec_noise = self.spec_noise(audio_batch, audio_mask, audio_embs.shape[-1])
+            if spec_noise is not None:
+                # As in the original code: the spectrogram is added to both halves of [semantic ; audio].
+                combined = combined + torch.cat((spec_noise, spec_noise), dim=-1)
         context = self.token_proj(combined)  # [batch, max_tokens, decoder_width]
         return context.masked_fill(~attention_mask.unsqueeze(-1), 0), attention_mask
 
@@ -172,12 +181,28 @@ class BartCaptionModel(pl.LightningModule):
         query_embs = self.qformer(qformer_input, qformer_mask)  # [batch, num_queries, hidden]
         query_mask = attention_mask.new_ones(query_embs.shape[:2])
         if self.use_audio_tokens:
-            memory = torch.cat((query_embs, audio_embs), dim=1)  # [batch, num_queries + max_tokens, hidden]
+            audio_part = audio_embs
+            if training:
+                spec_noise = self.spec_noise(audio_batch, attention_mask, audio_embs.shape[-1])
+                if spec_noise is not None:
+                    audio_part = audio_embs + spec_noise
+            memory = torch.cat((query_embs, audio_part), dim=1)  # [batch, num_queries + max_tokens, hidden]
             memory_mask = torch.cat((query_mask, attention_mask), dim=1)
         else:
             memory, memory_mask = query_embs, query_mask
         context = self.token_proj(memory)  # [batch, memory_len, decoder_width]
         return context.masked_fill(~memory_mask.unsqueeze(-1), 0), memory_mask
+
+    def spec_noise(self, audio_batch, attention_mask, width):
+        """Mel spectrogram resized to each clip's tokens [B, T, width], or None if absent."""
+        specs = audio_batch.get("specs")
+        if specs is None:
+            return None
+        noise = resize_spec(
+            specs.to(attention_mask.device, torch.float32), audio_batch["spec_lengths"],
+            attention_mask.sum(1).tolist(), width, self.spec_layout,
+        )
+        return noise.masked_fill(~attention_mask.unsqueeze(-1), 0)
 
     def forward(self, audio_batch, captions):
         context, attention_mask = self.encode_audio(audio_batch, training=True)

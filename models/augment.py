@@ -4,7 +4,8 @@
   are blended with another clip from the batch, ``x = lam * x + (1 - lam) * x[perm]`` with one
   ``lam`` per batch drawn from an asymmetric Beta(0.4, 0.4), so ``lam`` is in [0.5, 1] and the
   original clip dominates. Captions are not mixed.
-- Spectrogram noise: added in a later commit (``resize_spec``).
+- Spectrogram noise: the clip's mel spectrogram is resized to the shape of its audio tokens
+  and added to them before the final projection into the decoder (training only).
 """
 
 from typing import Any, Dict, Iterable, Union
@@ -12,6 +13,7 @@ from typing import Any, Dict, Iterable, Union
 import torch
 from torch import Tensor
 from torch.distributions.beta import Beta
+from torch.nn import functional as F
 
 
 def sample_lambda(alpha: float = 0.4, asymmetric: bool = True, size: Iterable[int] = ()) -> Tensor:
@@ -58,3 +60,30 @@ def mask_aware_mixup(tokens: Tensor, mask: Tensor, alpha: float = 0.4):
     mixed = tokens * lam + tokens[perm] * (1.0 - lam)
     mixed_mask = mask | mask[perm]
     return mixed.masked_fill(~mixed_mask.unsqueeze(-1), 0), mixed_mask, {"perm": perm, "lam": lam}
+
+
+def resize_spec(specs: Tensor, spec_lengths, token_lengths, width: int,
+                layout: str = "freq_as_tokens") -> Tensor:
+    """Resize each clip's mel spectrogram [n_mels, frames] to its own [T_i, width] and pad.
+
+    ``freq_as_tokens`` reproduces the original code: mel bins are stretched over the token
+    axis and time over the feature axis. ``time_as_tokens`` aligns time with the tokens and
+    stretches the mel bins over the feature axis.
+    specs [B, n_mels, max_frames]; returns [B, max(token_lengths), width], zero past T_i.
+    """
+    if layout not in ("freq_as_tokens", "time_as_tokens"):
+        raise ValueError(f"Unknown spec layout {layout!r}.")
+    batch = specs.shape[0]
+    max_tokens = max(int(t) for t in token_lengths)
+    out = specs.new_zeros(batch, max_tokens, width)
+    for i in range(batch):
+        spec = specs[i, :, :int(spec_lengths[i])]  # [n_mels, frames]
+        if layout == "time_as_tokens":
+            spec = spec.transpose(0, 1)  # [frames, n_mels]
+        tokens = int(token_lengths[i])
+        if tokens == 0 or spec.numel() == 0:
+            continue
+        out[i, :tokens] = F.interpolate(
+            spec[None, None], size=(tokens, width), mode="bilinear", align_corners=False
+        )[0, 0]
+    return out

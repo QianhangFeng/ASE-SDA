@@ -10,7 +10,8 @@ try:
     import models.new_bart_token_enc as caption_module
     from models.audio_encoder import AudioEncoderModel
     from models.qformer_encoder import QFormerEncoder
-    from models.augment import mask_aware_mixup
+    from models.augment import mask_aware_mixup, resize_spec
+    from data_handling.audio_preprocessing import SpecExtractor
     from tests.test_caption_flow import CaptionFlowTests, TinyBackend, TinyTokenizer
 except ModuleNotFoundError:
     torch = None
@@ -86,6 +87,23 @@ class AugmentTests(unittest.TestCase):
         torch.testing.assert_close(mixed[0, 0], torch.full((2,), lam * 1 + (1 - lam) * 3))
         torch.testing.assert_close(mixed[1, 3], torch.full((2,), (1 - lam) * 1))
 
+    def test_resize_spec_per_clip(self):
+        specs = torch.zeros(2, 4, 10)
+        specs[0, :, :10] = 1.0
+        specs[1, :, :6] = 2.0
+        out = resize_spec(specs, [10, 6], [5, 3], width=8)
+        self.assertEqual(tuple(out.shape), (2, 5, 8))
+        torch.testing.assert_close(out[0], torch.ones(5, 8))
+        torch.testing.assert_close(out[1, :3], torch.full((3, 8), 2.0))
+        self.assertTrue((out[1, 3:] == 0).all())
+        swapped = resize_spec(specs, [10, 6], [5, 3], width=8, layout="time_as_tokens")
+        self.assertEqual(tuple(swapped.shape), (2, 5, 8))
+
+    def test_spec_extractor_at_16k(self):
+        spec = SpecExtractor({"sr": 16000})(torch.randn(16000))
+        self.assertEqual(spec.shape[0], 64)
+        self.assertEqual(spec.shape[1], 101)  # 1 s at a 10 ms hop, centred frames
+
     def test_mixup_single_clip_unchanged(self):
         tokens, mask = torch.randn(1, 3, 2), torch.ones(1, 3, dtype=torch.bool)
         mixed, mixed_mask, info = mask_aware_mixup(tokens, mask)
@@ -116,6 +134,25 @@ class QFormerCaptionFlowTests(unittest.TestCase):
             torch.testing.assert_close(mask.sum(1), torch.tensor([NUM_QUERIES + 3, NUM_QUERIES + 2]))
             self.assertEqual(model.generate(audio_batch=batch, num_beams=2, max_length=5),
                              ["decoded", "decoded"])
+
+    def test_spec_noise_only_in_training(self):
+        torch.manual_seed(1)
+        model = make_model()
+        batch = CaptionFlowTests.audio_batch()
+        batch["specs"] = torch.full((2, 4, 6), 5.0)
+        batch["spec_lengths"] = [6, 4]
+        model.eval()
+        with torch.no_grad():
+            _, audio_mask = model.forward_encoder(batch)
+            noise = model.spec_noise(batch, audio_mask, HIDDEN)
+            self.assertEqual(tuple(noise.shape), (2, 3, HIDDEN))
+            self.assertTrue((noise[1, 2:] == 0).all())  # clip b has 2 audio tokens
+            plain, _ = model.encode_audio(batch, training=False)
+            model.use_mixup = False  # isolate the spec noise
+            noisy, _ = model.encode_audio(batch, training=True)
+        torch.testing.assert_close(plain[:, :NUM_QUERIES], noisy[:, :NUM_QUERIES])
+        # queries are not affected by spec noise; the audio-token part is
+        self.assertFalse(torch.allclose(plain[:, NUM_QUERIES:], noisy[:, NUM_QUERIES:]))
 
     def test_queries_only(self):
         model = make_model(use_audio_tokens=False).eval()
