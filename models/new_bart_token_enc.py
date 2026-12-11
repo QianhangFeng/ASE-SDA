@@ -18,6 +18,7 @@ from models.audio_encoder import AudioEncoderModel
 from data_handling.aac_tokenizer import AACTokenizer
 from .token_encoder import TokenEncoder, Projection
 from .qformer_encoder import QFormerEncoder
+from .augment import mask_aware_mixup
 
 from tools.utils import decode_output
 token_path = Path(__file__).resolve().parents[1] / "settings" / "tokenizer.json"
@@ -45,6 +46,9 @@ class BartCaptionModel(pl.LightningModule):
         dropout_rate = 0.5
 
         self.decoder_pretrained = config["text_decoder_args"].get("pretrained", False)
+        # Paper's mixup: blend each clip's tokens with another clip in the batch (training only).
+        # Applied to the semantic branch's input only; the raw audio tokens stay clean.
+        self.use_mixup = config.get("data_args", {}).get("mixup", False)
 
         token_args = config['token_encoder_args']
         hidden_size = token_args['hidden_size']
@@ -152,13 +156,20 @@ class BartCaptionModel(pl.LightningModule):
         audio_embs, attention_mask = self.forward_encoder(audio_batch)
         if self.token_encoder_type == 'qformer':
             return self.encode_audio_qformer(audio_batch, audio_embs, attention_mask, training)
-        token_embs = self.forward_token_encoder(audio_embs, attention_mask)
+        token_input, token_mask = audio_embs, attention_mask
+        if training and self.use_mixup:
+            token_input, token_mask, _ = mask_aware_mixup(audio_embs, attention_mask)
+            attention_mask = token_mask  # positions only the partner clip has are valid too
+        token_embs = self.forward_token_encoder(token_input, token_mask)
         combined = torch.cat((token_embs, audio_embs), dim=-1)
         context = self.token_proj(combined)  # [batch, max_tokens, decoder_width]
         return context.masked_fill(~attention_mask.unsqueeze(-1), 0), attention_mask
 
     def encode_audio_qformer(self, audio_batch, audio_embs, attention_mask, training):
-        query_embs = self.qformer(audio_embs, attention_mask)  # [batch, num_queries, hidden]
+        qformer_input, qformer_mask = audio_embs, attention_mask
+        if training and self.use_mixup:
+            qformer_input, qformer_mask, _ = mask_aware_mixup(audio_embs, attention_mask)
+        query_embs = self.qformer(qformer_input, qformer_mask)  # [batch, num_queries, hidden]
         query_mask = attention_mask.new_ones(query_embs.shape[:2])
         if self.use_audio_tokens:
             memory = torch.cat((query_embs, audio_embs), dim=1)  # [batch, num_queries + max_tokens, hidden]

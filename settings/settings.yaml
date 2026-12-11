@@ -42,6 +42,7 @@ audio_args:
 data_args:
   dataset: "Clotho"
   fn_train: True
+  mixup: true         # paper's asymmetric mixup on the semantic branch input (training only)
   batch_size: 8
   val_batch_size: 8
   num_workers: 8

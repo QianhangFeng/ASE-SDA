@@ -10,6 +10,7 @@ try:
     import models.new_bart_token_enc as caption_module
     from models.audio_encoder import AudioEncoderModel
     from models.qformer_encoder import QFormerEncoder
+    from models.augment import mask_aware_mixup
     from tests.test_caption_flow import CaptionFlowTests, TinyBackend, TinyTokenizer
 except ModuleNotFoundError:
     torch = None
@@ -39,7 +40,7 @@ def make_model(**token_overrides):
         "audio_encoder_args": {"model_arch": "dasheng", "freeze": False},
         "token_encoder_args": token_args,
         "text_decoder_args": {"name": "offline-tiny-bart", "hidden_size": HIDDEN, "pretrained": False},
-        "data_args": {},
+        "data_args": {"mixup": True},
         "optim_args": {},
     }
     backend = TinyBackend()
@@ -68,6 +69,28 @@ class QFormerEncoderTests(unittest.TestCase):
         poisoned = tokens.clone()
         poisoned[~mask] = 1000.0
         torch.testing.assert_close(out, qformer(poisoned, mask))
+
+
+@unittest.skipIf(torch is None, "Caption dependencies are required for the Q-Former tests")
+class AugmentTests(unittest.TestCase):
+    def test_mixup_lambda_and_union_mask(self):
+        torch.manual_seed(3)
+        tokens = torch.zeros(2, 4, 2)
+        tokens[0, :4] = 1.0
+        tokens[1, :2] = 3.0
+        mask = torch.tensor([[True] * 4, [True, True, False, False]])
+        mixed, mixed_mask, info = mask_aware_mixup(tokens, mask)
+        lam = info["lam"].item()
+        self.assertGreaterEqual(lam, 0.5)
+        self.assertTrue(mixed_mask.all())  # union of both clips
+        torch.testing.assert_close(mixed[0, 0], torch.full((2,), lam * 1 + (1 - lam) * 3))
+        torch.testing.assert_close(mixed[1, 3], torch.full((2,), (1 - lam) * 1))
+
+    def test_mixup_single_clip_unchanged(self):
+        tokens, mask = torch.randn(1, 3, 2), torch.ones(1, 3, dtype=torch.bool)
+        mixed, mixed_mask, info = mask_aware_mixup(tokens, mask)
+        self.assertIs(mixed, tokens)
+        self.assertIsNone(info)
 
 
 @unittest.skipIf(torch is None, "Caption dependencies are required for the Q-Former tests")
