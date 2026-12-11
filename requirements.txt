@@ -11,6 +11,9 @@ tokenizers>=0.14
 warmup-scheduler>=0.3
 gensim>=4.3
 loguru>=0.7
+# imported at the top of coco_caption/pycocotools/coco.py (not used for caption scoring, but needed to import)
+scikit-image
+matplotlib
 
 # SPIDEr validation still needs the external coco_caption package used by
-# eval_metrics.py; see ENCODER_MIGRATION.md.
+# eval_metrics.py; see SETUP.md.

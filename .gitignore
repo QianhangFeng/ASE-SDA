@@ -1,0 +1,8 @@
+outputs/
+pretrained_models/
+models/convnext/
+coco_caption/
+__pycache__/
+*.pyc
+*.out
+.venv/

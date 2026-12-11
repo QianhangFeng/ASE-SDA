@@ -45,6 +45,8 @@ def parse_args():
     parser.add_argument("--beats-checkpoint", help="Official BEATs pre-trained .pt checkpoint")
     parser.add_argument("--checkpoint", help="Resume/validate a same-encoder Lightning .ckpt")
     parser.add_argument("--init-weights", help="Warm-start non-encoder weights from an older .pt/.ckpt")
+    parser.add_argument("--smoke", action="store_true",
+                        help="1 epoch on 20 train batches and 2 val batches, to check the pipeline runs")
     args = parser.parse_args()
     if args.checkpoint and args.init_weights:
         parser.error("--checkpoint and --init-weights cannot be combined")
@@ -67,6 +69,11 @@ def main():
     if args.beats_checkpoint:
         encoder_args["checkpoint_path"] = args.beats_checkpoint
     config["audio_args"] = resolve_audio_args(config)
+    if args.smoke:
+        config["exp_name"] = f"{config['exp_name']}_smoke"
+        config.setdefault("training", {}).update(
+            epochs=1, limit_train_batches=20, limit_val_batches=2
+        )
 
     pl.seed_everything(config["seed"], workers=True)
     folder_name = (
@@ -91,6 +98,8 @@ def main():
         "devices": training.get("devices", 1),
         "precision": training.get("precision", "32-true"),
         "num_sanity_val_steps": 0,
+        "limit_train_batches": training.get("limit_train_batches", 1.0),
+        "limit_val_batches": training.get("limit_val_batches", 1.0),
         "logger": CSVLogger(log_dir, name=config["exp_name"]),
     }
     if args.mode == "train":

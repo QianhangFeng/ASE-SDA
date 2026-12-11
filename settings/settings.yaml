@@ -13,21 +13,26 @@ audio_args:
   n_mels: 64
   mono: True
 
+  # Clotho paths are relative to the ASE-SDA folder and assume the data sits in ../data
+  # (development/, validation/, evaluation/ and the clotho_captions_*.csv files).
+  # Change them to absolute paths on the cluster if the data lives elsewhere.
+  # AudioCaps and WavCaps paths are only read when add_ac / add_wc are True in
+  # data_handling/captionmodule.py (both False by default).
   train_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/train"
-  train_clotho_wav_path: "/home/feng/desktop/data/audio/clotho/development"
+  train_clotho_wav_path: "../data/development"
   val_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/val"
-  val_clotho_wav_path: "/home/feng/desktop/data/audio/clotho/validation"
+  val_clotho_wav_path: "../data/validation"
   test_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/test"
-  test_clotho_wav_path: "/home/feng/desktop/data/audio/clotho/evaluation"
+  test_clotho_wav_path: "../data/evaluation"
 
   train_wavcaps_wav_path: "/home/feng/desktop/data/audio/wavcaps/"
 
   train_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/train.csv"
-  train_clotho_csv_path: "/home/feng/desktop/data/caption/clotho/clotho_captions_development.csv"
+  train_clotho_csv_path: "../data/clotho_captions_development.csv"
   val_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/val.csv"
-  val_clotho_csv_path: "/home/feng/desktop/data/caption/clotho/clotho_captions_validation.csv"
+  val_clotho_csv_path: "../data/clotho_captions_validation.csv"
   test_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/test.csv"
-  test_clotho_csv_path: "/home/feng/desktop/data/caption/clotho/clotho_captions_evaluation.csv"
+  test_clotho_csv_path: "../data/clotho_captions_evaluation.csv"
 
   train_wavcaps_json_path_as: "/home/feng/desktop/data/caption/wavcaps/as_final.json"
   train_wavcaps_json_path_bbc: "/home/feng/desktop/data/caption/wavcaps/bbc_final.json"
