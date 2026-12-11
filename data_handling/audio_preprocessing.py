@@ -1,0 +1,175 @@
+"""CPU audio preprocessing performed by DataLoader workers."""
+
+import hashlib
+import json
+
+import torch
+import torchaudio
+import transformers
+from torch.nn import functional as F
+
+from models.encoder_specs import encoder_spec
+
+
+class AudioPreprocessor:
+    def __init__(self, config):
+        args = config["audio_encoder_args"]
+        self.arch = args["model_arch"]
+        self.sample_rate = config["audio_args"]["sr"]
+        self.model_name = args.get("model_name") or encoder_spec(self.arch)["model_name"]
+        self.revision = args.get("revision")
+        self.beats_window_seconds = args.get("beats_window_seconds")
+        self.extractor = None
+        self.window_size = None
+
+        if self.arch == "clap":
+            from transformers import ClapFeatureExtractor
+
+            self.extractor = ClapFeatureExtractor.from_pretrained(
+                self.model_name, revision=self.revision
+            )
+            if self.extractor.sampling_rate != self.sample_rate:
+                raise ValueError("CLAP feature extractor sample rate does not match the audio data.")
+            self.window_size = int(self.extractor.nb_max_samples)
+        elif self.arch == "dasheng":
+            from transformers import AutoConfig, AutoFeatureExtractor
+
+            self.extractor = AutoFeatureExtractor.from_pretrained(
+                self.model_name, revision=self.revision, trust_remote_code=True
+            )
+            model_config = AutoConfig.from_pretrained(
+                self.model_name, revision=self.revision, trust_remote_code=True
+            )
+            if self.extractor.sampling_rate != self.sample_rate:
+                raise ValueError("Dasheng feature extractor sample rate does not match the audio data.")
+            self.window_size = int(model_config.encoder_kwargs["target_length"])
+        elif self.arch == "beats":
+            if self.beats_window_seconds is not None:
+                if self.beats_window_seconds <= 0:
+                    raise ValueError("beats_window_seconds must be positive.")
+                self.window_size = int(self.beats_window_seconds * self.sample_rate)
+        else:
+            raise ValueError(f"Unsupported audio encoder: {self.arch}")
+
+        settings = {
+            "arch": self.arch,
+            "sample_rate": self.sample_rate,
+            "model_name": self.model_name,
+            "revision": self.revision,
+            "window_size": self.window_size,
+            "clap_padding": "pad",
+            "clap_truncation": "rand_trunc",
+            "beats_fbank": "kaldi-128-25ms-10ms-15.41663-6.55582-v1",
+            "extractor": self.extractor.to_dict() if self.extractor else None,
+            "transformers_version": transformers.__version__,
+            "torchaudio_version": torchaudio.__version__,
+        }
+        self.fingerprint = hashlib.sha256(
+            json.dumps(settings, sort_keys=True, default=str).encode()
+        ).hexdigest()
+
+    def prepare(self, waveform):
+        """Return ordered model inputs and each window's unpadded sample/frame count."""
+        waveform = torch.as_tensor(waveform, dtype=torch.float32)
+        if waveform.ndim != 1 or waveform.numel() == 0:
+            raise ValueError("Expected a nonempty mono waveform.")
+
+        if self.arch == "clap":
+            pieces = waveform.split(self.window_size)
+            prepared = []
+            for piece in pieces:
+                values = self.extractor(
+                    piece.numpy(), sampling_rate=self.sample_rate,
+                    padding="pad", truncation="rand_trunc", return_tensors="pt"
+                )
+                prepared.append(({
+                    "input_features": values["input_features"][0],
+                    "is_longer": values["is_longer"][0],
+                }, piece.numel()))
+            return prepared
+
+        if self.arch == "dasheng":
+            values = self.extractor(
+                waveform.unsqueeze(0), sampling_rate=self.sample_rate,
+                return_tensors="pt"
+            )
+            mel = torch.as_tensor(values["input_values"][0], dtype=torch.float32)  # [64, frames]
+            if mel.ndim != 2:
+                raise ValueError("Dasheng preprocessing must return [mel, time].")
+            prepared = []
+            for piece in mel.split(self.window_size, dim=-1):
+                valid = piece.shape[-1]
+                prepared.append(({
+                    "input_values": F.pad(piece, (0, self.window_size - valid))
+                }, valid))
+            return prepared
+
+        from torchaudio.compliance.kaldi import fbank
+
+        pieces = waveform.split(self.window_size) if self.window_size else (waveform,)
+        prepared = []
+        for piece in pieces:
+            features = fbank(
+                piece.unsqueeze(0) * (2 ** 15), num_mel_bins=128,
+                sample_frequency=self.sample_rate, frame_length=25, frame_shift=10,
+            )
+            features = (features - 15.41663) / (2 * 6.55582)  # [frames, 128]
+            prepared.append(({"input_values": features}, features.shape[0]))
+        return prepared
+
+
+class AudioCollator:
+    def __init__(self, config, preprocessor=None):
+        self.config = config
+        self.preprocessor = preprocessor
+
+    def __call__(self, batch):
+        valid_batch = [item for item in batch if item[0] is not None]
+        if not valid_batch:
+            return None, None, None
+        if self.preprocessor is None:
+            self.preprocessor = AudioPreprocessor(self.config)
+
+        windows, owners, valid_units, sample_keys = [], [], [], []
+        captions, names = [], []
+        seen_keys = set()
+        for owner, (waveform, caption, name, _) in enumerate(valid_batch):
+            waveform = torch.as_tensor(waveform, dtype=torch.float32)
+            sample_key = hashlib.sha256(waveform.numpy().tobytes()).hexdigest()
+            sample_keys.append(sample_key)
+            captions.append(caption)
+            names.append(name)
+            if sample_key in seen_keys:
+                continue
+            seen_keys.add(sample_key)
+            for inputs, length in self.preprocessor.prepare(waveform):
+                windows.append(inputs)
+                owners.append(owner)
+                valid_units.append(length)
+
+        if not windows:
+            raise ValueError("No audio windows were produced by preprocessing.")
+        if self.preprocessor.arch == "beats":
+            max_frames = max(window["input_values"].shape[0] for window in windows)
+            model_inputs = {
+                "input_values": torch.stack([
+                    F.pad(window["input_values"],
+                          (0, 0, 0, max_frames - window["input_values"].shape[0]))
+                    for window in windows
+                ])
+            }
+        else:
+            model_inputs = {
+                key: torch.stack([window[key] for window in windows])
+                for key in windows[0]
+            }
+
+        audio_batch = {
+            "inputs": model_inputs,  # [windows, model-specific dimensions]
+            "owners": owners,
+            "valid_units": valid_units,
+            "sample_keys": sample_keys,
+            "preprocess_fingerprint": self.preprocessor.fingerprint,
+            "window_size": self.preprocessor.window_size,
+        }
+        return audio_batch, captions, names

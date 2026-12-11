@@ -1,7 +1,5 @@
 import random
 import pandas as pd
-import librosa
-import numpy as np
 import os
 import torchaudio
 from torch.utils.data import Dataset
@@ -9,59 +7,25 @@ from data_handling.text_transform import text_preprocess
 import json
 
 
-def resample(audio_path, expect_sr, random_crop=True):
-    orig_sr = librosa.get_samplerate(audio_path)
-    orig_time = librosa.get_duration(path=audio_path)
-
-    segment_seconds = 30
-
-    if orig_time < 5:
-        raise ValueError
-
-    if segment_seconds < orig_time:
-        if random_crop:
-            segment_start_time = random.randint(0, int(orig_time - segment_seconds))
-        else:
-            segment_start_time = (orig_time - segment_seconds) / 2
-        orig_seg_start_sample = round(segment_start_time * orig_sr)
-        orig_seg_samples = round(segment_seconds * orig_sr)
-    else:
-        orig_seg_start_sample = 0
-        orig_seg_samples = -1
-
-    try:
-        audio, fs = torchaudio.load(
-            audio_path,
-            frame_offset=orig_seg_start_sample,
-            num_frames=orig_seg_samples
-        )
-    except RuntimeError:
-        raise ValueError
-
-    # All three encoders expect a mono waveform.
+def resample(audio_path, expect_sr, random_crop=False, max_duration_seconds=None):
+    """Load a mono waveform and resample it before measuring or cropping it."""
+    audio, source_sr = torchaudio.load(audio_path)
     audio = audio.mean(dim=0)
-
-    if orig_sr != expect_sr:
-        audio = librosa.resample(audio.numpy(), orig_sr=orig_sr, target_sr=expect_sr, res_type="fft")
-        
-    return audio.tolist()
-
-
-def pad_or_truncate(x, audio_length):
-    if len(x) <= audio_length:
-        return np.concatenate((x, np.zeros(audio_length - len(x))), axis=0)
-    else:
-        max_start = len(x) - audio_length
-        start = random.randint(0, max_start)
-        x = x[start: start + audio_length]
-        return np.array(x)
-
-
-def truncate(x, max_length):
-    max_start = len(x) - max_length
-    start = random.randint(0, max_start)
-    x = x[start: start + max_length]
-    return np.array(x)
+    if source_sr != expect_sr:
+        audio = torchaudio.functional.resample(audio, source_sr, expect_sr)
+    if audio.numel() == 0:
+        raise ValueError("Audio file has no samples.")
+    if max_duration_seconds is not None:
+        max_samples = round(max_duration_seconds * expect_sr)
+        if max_samples <= 0:
+            raise ValueError("max_duration_seconds must be positive.")
+        if audio.numel() > max_samples:
+            offset = (
+                random.randint(0, audio.numel() - max_samples)
+                if random_crop else (audio.numel() - max_samples) // 2
+            )
+            audio = audio[offset:offset + max_samples]
+    return audio
 
 
 def read_json(json_path):
@@ -85,6 +49,8 @@ class AudioCaptionDataset(Dataset):
         self.dataset = dataset
         self.split = split
         self.expect_sr = audio_config['sr']
+        self.max_duration_seconds = audio_config.get('max_duration_seconds')
+        self.random_crop = audio_config.get('random_crop', False) and split == 'train'
 
 
         if self.split == 'train':
@@ -162,14 +128,14 @@ class AudioCaptionDataset(Dataset):
             return None, None, None, None
         
         try:
-            audio = resample(wav_path, self.expect_sr, random_crop=self.split == 'train')
-        except ValueError:
-            # 当文件损坏时会产生ValueError异常
+            audio = resample(
+                wav_path, self.expect_sr, self.random_crop, self.max_duration_seconds
+            )
+        except (ValueError, RuntimeError, OSError):
             return None, None, None, None
         
 
         if isinstance(self.captions[index], list):
-            # 数据清洗, 未添加标签
             caption = [text_preprocess(cap) for cap in self.captions[index]]
         else:
             caption = text_preprocess(self.captions[index])

@@ -13,7 +13,6 @@ import random
 import sys
 from loguru import logger
 from tools.file_io import load_pickle_file
-from gensim.models.word2vec import Word2Vec
 from pathlib import Path
 import os
 
@@ -54,6 +53,7 @@ class AverageMeter(object):
 
 
 def align_word_embedding(words_list_path, model_path, nhid):
+    from gensim.models.word2vec import Word2Vec
 
     words_list = load_pickle_file(words_list_path)
     w2v_model = Word2Vec.load(model_path)

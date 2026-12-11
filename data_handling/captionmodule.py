@@ -1,16 +1,12 @@
-import torch
 from data_handling.caption_dataset import AudioCaptionDataset, resample
+from data_handling.audio_preprocessing import AudioCollator
 from torch.utils.data import DistributedSampler, DataLoader
-import numpy as np
-import torch.nn.functional as F
 import pytorch_lightning as pl
-import librosa
 
 import os
 from torch.utils.data import Dataset
 from data_handling.text_transform import text_preprocess
 import json
-from functools import partial
 from pathlib import Path
 
 from models.encoder_specs import resolve_audio_args
@@ -20,7 +16,11 @@ class Data_iter(pl.LightningDataModule):
         super(Data_iter, self).__init__()
 
         self.config = config
+        if config["data_args"].get("use_spec", False):
+            raise ValueError("The fixed-length use_spec fusion path is not supported.")
         self.audio_config = resolve_audio_args(config)
+        self.config["audio_args"] = self.audio_config
+        self.collator = AudioCollator(self.config)
 
         self.fn_train=config['data_args']['fn_train']
 
@@ -53,16 +53,11 @@ class Data_iter(pl.LightningDataModule):
             dataset=data_set,
             batch_size=self.batch_size,
             num_workers=self.num_workers,
+            persistent_workers=self.num_workers > 0,
             pin_memory=True,
             sampler=sampler,
             shuffle=shuffle,
-            collate_fn=partial(
-                train_collate_fn,
-                audio_config=self.audio_config,
-                use_spec=self.config["data_args"].get("use_spec", False),
-                seq_len=self.config["token_encoder_args"]["seq_len"],
-                hidden_size=self.config["token_encoder_args"]["hidden_size"],
-            ),
+            collate_fn=self.collator,
             drop_last=True
         )
 
@@ -71,10 +66,11 @@ class Data_iter(pl.LightningDataModule):
         return DataLoader(data_set,
                           batch_size=self.val_batch_size,
                           num_workers=self.num_workers,
+                          persistent_workers=self.num_workers > 0,
                           pin_memory=True,
                           sampler=None,
                           shuffle=False,
-                          collate_fn=val_collate_fn,
+                          collate_fn=self.collator,
                           drop_last=False
         )
 
@@ -88,6 +84,8 @@ class Total_dataset(Dataset):
         self.train_dataset_list = []
         audio_config = resolve_audio_args(config)
         self.expect_sr = audio_config['sr']
+        self.max_duration_seconds = audio_config.get('max_duration_seconds')
+        self.random_crop = audio_config.get('random_crop', False)
 
         if fn_train:
             if add_ac:
@@ -160,13 +158,13 @@ class Total_dataset(Dataset):
             return None, None, None, None
         
         try:
-            audio = resample(wav_path, self.expect_sr)
-        except ValueError:
-            # 当文件损坏时会产生ValueError异常
+            audio = resample(
+                wav_path, self.expect_sr, self.random_crop, self.max_duration_seconds
+            )
+        except (ValueError, RuntimeError, OSError):
             return None, None, None, None
         
         if isinstance(self.captions[index], list):
-            # 数据清洗, 未添加标签
             caption = [text_preprocess(cap) for cap in self.captions[index]]
         else:
             caption = text_preprocess(self.captions[index])
@@ -174,58 +172,6 @@ class Total_dataset(Dataset):
         audio_name = wav_path.split("/")[-1]
 
         return audio, caption, audio_name, len(audio)
-
-def train_collate_fn(batch, audio_config=None, use_spec=False, seq_len=94, hidden_size=768):
-    if isinstance(batch, list):
-        batch = [(audio, caption, audio_name, lens) for (audio, caption, audio_name, lens) in
-                 batch if audio is not None]
-    if not batch:
-        return None, None, None, None, None
-
-    audios = [i[0] for i in batch]
-    lens = [i[-1] for i in batch]
-    audio_list = pad(audios, lens)
-    caption_list = [i[1] for i in batch]
-    audio_name_list = [i[2] for i in batch]
-
-    audio_arr = np.array(audio_list)
-
-    if use_spec:
-        if audio_config is None:
-            raise ValueError("audio_config is required when use_spec is true.")
-        sample_rate = audio_config["sr"]
-        specs = librosa.feature.melspectrogram(
-            y=audio_arr, sr=sample_rate,
-            n_fft=audio_config["n_fft"], n_mels=audio_config["n_mels"],
-            hop_length=audio_config["hop_length"],
-            fmax=min(audio_config["f_max"], sample_rate / 2),
-            fmin=audio_config["f_min"],
-        )
-        specs = torch.from_numpy(specs)
-        if specs.shape[2] != hidden_size:
-            specs = F.interpolate(specs, size=hidden_size, mode='linear')
-        if specs.shape[1] != seq_len:
-            specs = F.interpolate(specs.permute(0, 2, 1), size=seq_len, mode='linear').permute(0, 2, 1)
-    else:
-        specs = None
-    
-    audio_arr = torch.from_numpy(audio_arr)
-
-    return audio_arr, specs, caption_list, audio_name_list, torch.tensor(lens)
-
-def val_collate_fn(batch):
-    batch = [item for item in batch if item[0] is not None]
-    if not batch:
-        return None, None, None, None
-    audios = [i[0] for i in batch]
-    lens = [i[-1] for i in batch]
-    audio_list = pad(audios, lens)
-    caption_list = [i[1] for i in batch]
-    audio_name_list = [i[2] for i in batch]
-
-    audio_arr = torch.from_numpy(np.array(audio_list))
-
-    return audio_arr, caption_list, audio_name_list, torch.tensor(lens)
 
 def _get_sampler(dataset,
                  shuffle,
@@ -240,15 +186,3 @@ def _get_sampler(dataset,
     return DistributedSampler(
         dataset, num_replicas=num_tasks, rank=global_rank, shuffle=shuffle
     )
-
-def pad(audios, lens):
-    max_len = max(lens)
-    final_audios = []
-    for i, (audio, audio_len) in enumerate(zip(audios, lens)):
-        audio = torch.tensor(audio)
-        if audio_len<max_len:
-            pad_length = max_len - audio_len
-            audio = F.pad(audio, [0, pad_length], "constant", 0.0)
-        final_audios.append(audio)
-    waveforms = torch.stack(final_audios, dim=0)
-    return waveforms

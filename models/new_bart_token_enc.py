@@ -32,13 +32,11 @@ class BartCaptionModel(pl.LightningModule):
             **config["audio_encoder_args"],
             audio_args=config["audio_args"],
             hidden_size=config["token_encoder_args"]["hidden_size"],
-            seq_len=config["token_encoder_args"]["seq_len"],
         )
         self.encoder = AudioEncoderModel(encoder_config)
         
 
         self.freeze_token_encoder = False
-        self.mix_audio = True
         
         self.freeze_decoder = False
         
@@ -78,16 +76,15 @@ class BartCaptionModel(pl.LightningModule):
         
         self.validation_step_outputs = []
 
-    def forward_encoder(self, audios, audio_lengths=None):
-        return self.encoder(audios, lengths=audio_lengths)
+    def forward_encoder(self, audio_batch):
+        return self.encoder(audio_batch)
 
-    def forward_token_encoder(self, encoder_outputs, training=False):
+    def forward_token_encoder(self, encoder_outputs, attention_mask):
         if self.freeze_token_encoder:
             self.token_encoder.eval()
-        encoder_outputs, mixdict = self.token_encoder(encoder_outputs, training=self.mix_audio if training else False)
-        return encoder_outputs, mixdict
+        return self.token_encoder(encoder_outputs, attention_mask)
 
-    def forward_decoder(self, text, encoder_outputs):
+    def forward_decoder(self, text, encoder_outputs, encoder_mask):
         if self.decoder_pretrained:
             text_tokens = self.tokenizer(text,
                         padding='longest',
@@ -117,13 +114,11 @@ class BartCaptionModel(pl.LightningModule):
 
         if self.freeze_decoder:
             self.decoder.eval()
-        d = self.decoder.model.decoder
-        decoder_inputs_embeds = d.embed_tokens(decoder_input_ids) * d.embed_scale
-        
         decoder_outputs = self.decoder(
             decoder_attention_mask=attention_mask,
-            decoder_inputs_embeds=decoder_inputs_embeds,
-            encoder_outputs=(encoder_outputs,),
+            decoder_input_ids=decoder_input_ids,
+            encoder_outputs=BaseModelOutput(last_hidden_state=encoder_outputs),
+            attention_mask=encoder_mask.long(),
             return_dict=True,
         )
         
@@ -133,36 +128,34 @@ class BartCaptionModel(pl.LightningModule):
             
         return loss
 
-    def forward(self, audios, specs, captions, audio_lengths=None):
-        audio_embs = self.forward_encoder(audios, audio_lengths)
+    def encode_audio(self, audio_batch):
+        audio_embs, attention_mask = self.forward_encoder(audio_batch)
+        token_embs = self.forward_token_encoder(audio_embs, attention_mask)
+        combined = torch.cat((token_embs, audio_embs), dim=-1)
+        context = self.token_proj(combined)  # [batch, max_tokens, decoder_width]
+        return context.masked_fill(~attention_mask.unsqueeze(-1), 0), attention_mask
 
-        token_encoder_emb, _ = self.forward_token_encoder(encoder_outputs=audio_embs, training=True) # 2 proj
-        token_encoder_emb = torch.cat((token_encoder_emb, audio_embs), dim=2)
-
-        token_encoder_emb, _ = self.token_proj(token_encoder_emb, specs=specs, mix_up=False)
-
-        # token_encoder_emb, _ = self.token_proj(token_encoder_emb, specs=None, mix_up=False)
-        # token_encoder_emb = specs + token_encoder_emb
-
-        loss = self.forward_decoder(captions, token_encoder_emb)
-        return loss
+    def forward(self, audio_batch, captions):
+        context, attention_mask = self.encode_audio(audio_batch)
+        return self.forward_decoder(captions, context, attention_mask)
 
     def training_step(self, batch, batch_idx, dataloader_idx=None):
-        audios, specs, captions, names, audio_lengths = batch
-        if audios is None or captions is None:
+        audio_batch, captions, names = batch
+        if audio_batch is None or captions is None:
             return
-        loss = self.forward(audios, specs, captions, audio_lengths)
+        loss = self.forward(audio_batch, captions)
         return loss
 
    
     def validation_step(self, batch, batch_idx):
-        audios, gt_captions, names, audio_lengths = batch
-        if audios is None:
+        audio_batch, gt_captions, names = batch
+        if audio_batch is None:
             return
         pred_captions = []
+        encoder_context = self.encode_audio(audio_batch)
         
         for beamsize in range(2, 5):
-            output = self.generate(audios=audios, audio_lengths=audio_lengths, num_beams=beamsize)
+            output = self.generate(encoder_context=encoder_context, num_beams=beamsize)
             pred_captions.append(output)
 
         res = {'pred_captions': pred_captions, 'gt_captions': gt_captions, 'names': names}
@@ -219,8 +212,8 @@ class BartCaptionModel(pl.LightningModule):
         return {"optimizer": optimizer, "lr_scheduler": scheduler_warmup}
 
     def generate(self,
-                 audios,
-                 audio_lengths=None,
+                 audio_batch=None,
+                 encoder_context=None,
                  use_nucleus_sampling=False,
                  num_beams=3,
                  max_length=30,
@@ -228,54 +221,30 @@ class BartCaptionModel(pl.LightningModule):
                  top_p=0.9,
                  repetition_penalty=1.0,
                  ):
-        # noise
-        audio_embs = self.forward_encoder(audios, audio_lengths)
-        token_encoder_emb, _ = self.forward_token_encoder(audio_embs, training=False) # 2 proj
-        encoder_outputs = torch.cat((token_encoder_emb, audio_embs), dim=2)
-        # proj
-        encoder_outputs, _ = self.token_proj(encoder_outputs, specs=None, mix_up=False)
-
-
-        decoder_input_ids = torch.zeros((encoder_outputs.size(0), 1)).long().to(self.device)
-        decoder_input_ids[:, 0] = self.decoder.config.decoder_start_token_id
-        decoder_attention_mask = torch.ones((encoder_outputs.size(0), 1)).long().to(self.device)
-
-        d = self.decoder.model.decoder
-        decoder_inputs_embeds = d.embed_tokens(decoder_input_ids) * d.embed_scale
-
-        encoder_outputs = BaseModelOutput(encoder_outputs, None, None)
-
+        if encoder_context is None:
+            if audio_batch is None:
+                raise ValueError("audio_batch or encoder_context is required.")
+            encoder_context = self.encode_audio(audio_batch)
+        context, attention_mask = encoder_context
+        decoder_input_ids = torch.full(
+            (context.shape[0], 1), self.decoder.config.decoder_start_token_id,
+            dtype=torch.long, device=context.device,
+        )
+        generation_options = {
+            "do_sample": use_nucleus_sampling,
+            "num_beams": 1 if use_nucleus_sampling else num_beams,
+        }
         if use_nucleus_sampling:
-            outputs = self.decoder.generate(
-                input_ids=None,
-                attention_mask=None,
-                decoder_input_ids=None,
-                decoder_inputs_embeds=decoder_inputs_embeds,
-                decoder_attention_mask=decoder_attention_mask,
-                encoder_outputs=encoder_outputs,
-                max_length=max_length,
-                min_length=min_length,
-                do_sample=True,
-                top_p=top_p,
-                num_return_sequences=1,
-                repetition_penalty=1.1)
-        else:
-            outputs = self.decoder.generate(input_ids=None,
-                                            attention_mask=None,
-                                            decoder_input_ids=None,
-                                            decoder_attention_mask=decoder_attention_mask,
-                                            encoder_outputs=encoder_outputs,
-                                            head_mask=None,
-                                            decoder_head_mask=None,
-                                            inputs_embeds=None,
-                                            decoder_inputs_embeds=decoder_inputs_embeds,
-                                            use_cache=None,
-                                            output_attentions=None,
-                                            output_hidden_states=None,
-                                            max_length=max_length,
-                                            min_length=min_length,
-                                            num_beams=num_beams,
-                                            repetition_penalty=repetition_penalty)
+            generation_options["top_p"] = top_p
+        outputs = self.decoder.generate(
+            encoder_outputs=BaseModelOutput(last_hidden_state=context),
+            attention_mask=attention_mask.long(),
+            decoder_input_ids=decoder_input_ids,
+            max_length=max_length,
+            min_length=min_length,
+            repetition_penalty=repetition_penalty,
+            **generation_options,
+        )
         if self.decoder_pretrained:  
             captions = self.tokenizer.batch_decode(outputs, skip_special_tokens=True)
         else:

@@ -4,12 +4,13 @@ seed: 42
 
 audio_args:
   sr: null # selected automatically: CLAP 48000 Hz; Dasheng/BEATs 16000 Hz
+  max_duration_seconds: null # keep the full clip unless an explicit crop is requested
+  random_crop: false # true requires online feature extraction
   n_fft: 1024
   hop_length: 320
   f_min: 50
   f_max: 14000
   n_mels: 64
-  max_length: 0 # set to 10 for HTSAT encoder, and set to 0 or 30 for CNN encoder
   mono: True
 
   train_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/train"
@@ -39,7 +40,6 @@ data_args:
   batch_size: 8
   val_batch_size: 8
   num_workers: 8
-  use_spec: false
   total_size: 7464
 
 
@@ -49,10 +49,14 @@ audio_encoder_args:
   pretrained: true
   freeze: true # freezes pretrained backbone; any width adapter remains trainable
   checkpoint_path: null # required for beats (official pre-trained .pt)
+  revision: null # optional immutable Hugging Face revision
+  backbone_batch_size: 16 # maximum windows per backbone call
+  beats_window_seconds: null # optional BEATs memory limit; null uses the full clip
+  cache_dir: null # persistent raw-backbone-feature cache when freeze is true
 
 token_encoder_args:
-  hidden_size: 768 # 768
-  seq_len: 94
+  hidden_size: 768
+  max_position_embeddings: 8192
 
 text_decoder_args:
   name: "facebook/bart-base" # facebook/bart-base, llama

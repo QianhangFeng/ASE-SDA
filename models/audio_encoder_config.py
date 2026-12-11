@@ -15,9 +15,12 @@ class AudioEncoderConfig(PretrainedConfig):
         pretrained=True,
         freeze=True,
         checkpoint_path=None,
+        revision=None,
+        cache_dir=None,
+        backbone_batch_size=16,
+        beats_window_seconds=None,
         audio_args=None,
         hidden_size=768,
-        seq_len=94,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -29,14 +32,19 @@ class AudioEncoderConfig(PretrainedConfig):
                 f"{model_arch} requires {spec['sample_rate']} Hz audio; "
                 f"received {audio_args['sr']} Hz."
             )
-        if hidden_size <= 0 or seq_len <= 0:
-            raise ValueError("hidden_size and seq_len must be positive.")
+        if hidden_size <= 0 or backbone_batch_size <= 0:
+            raise ValueError("hidden_size and backbone_batch_size must be positive.")
+        if beats_window_seconds is not None and beats_window_seconds <= 0:
+            raise ValueError("beats_window_seconds must be positive.")
 
         self.model_arch = model_arch
         self.model_name = model_name or spec["model_name"]
         self.pretrained = pretrained
         self.freeze = freeze
         self.checkpoint_path = checkpoint_path
+        self.revision = revision
+        self.cache_dir = cache_dir if freeze and not (audio_args or {}).get("random_crop", False) else None
+        self.backbone_batch_size = backbone_batch_size
+        self.beats_window_seconds = beats_window_seconds
         self.sample_rate = spec["sample_rate"]
         self.hidden_size = hidden_size
-        self.seq_len = seq_len
