@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 *.out
 .venv/
+# scratch files from eval_metrics.py (left behind when scoring crashes)
+tmp/

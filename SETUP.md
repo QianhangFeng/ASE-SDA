@@ -36,9 +36,31 @@ curl -LO https://repo1.maven.org/maven2/edu/stanford/nlp/stanford-corenlp/3.6.0/
 cd ../../../..
 ```
 
-METEOR and SPICE run in Java: install it locally (`brew install openjdk` on a
-Mac) or load it on the cluster (e.g. `module load jdk`). SPICE uses about 8 GB
-of RAM and METEOR about 2 GB, so request at least 12 GB in batch jobs.
+METEOR and SPICE run in Java. SPICE needs **Java 8 to 14** (it uses the
+Nashorn JavaScript engine, removed in Java 15); METEOR works with any version.
+SPICE uses about 8 GB of RAM and METEOR about 2 GB, so request at least 12 GB
+in batch jobs.
+
+Two local patches to `coco_caption` are needed (the folder is not in git, so
+apply them after copying it):
+
+- `pycocoevalcap/meteor/meteor.py`: add `'-a', os.path.join('data', 'paraphrase-en.gz')`
+  to `meteor_cmd`. Without it METEOR cannot find its paraphrase table when the
+  project path contains a space and dies with a `BrokenPipeError`.
+- `pycocoevalcap/spice/spice.py`: run `os.environ.get('SPICE_JAVA', 'java')`
+  instead of `'java'`, and leave out `-cache` on Apple Silicon (its LMDB
+  library is x86_64 only). Then point `SPICE_JAVA` at a Java 11 binary.
+
+On a Mac:
+
+```bash
+brew install openjdk openjdk@11
+export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
+export SPICE_JAVA=/opt/homebrew/opt/openjdk@11/bin/java
+```
+
+On the cluster, load a Java 8 or 11 module (`module avail java`) and the
+default `java` covers both.
 
 ## 3. Data
 
@@ -68,3 +90,7 @@ module and environment activation lines first).
 
 On a Mac, Lightning uses the Apple GPU (MPS); set
 `PYTORCH_ENABLE_MPS_FALLBACK=1` so operations MPS lacks fall back to the CPU.
+
+A passing smoke run ends with `Trainer.fit stopped: max_epochs=1 reached`
+and saves `outputs/val_1_smoke_<encoder>_.../models/epoch=00-spider=<x>.ckpt`.
+SPIDEr is near 0 after 20 steps; the point is that every stage runs.
