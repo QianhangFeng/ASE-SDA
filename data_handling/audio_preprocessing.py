@@ -119,11 +119,12 @@ class AudioPreprocessor:
 
 
 class SpecExtractor:
-    """Mel spectrogram for the paper's spectrogram-noise augmentation.
+    """Computes the mel spectrogram used for the paper's spectrogram noise.
 
-    Same settings as the original librosa call (64 mels, power spectrogram, no log), with the
-    window and hop scaled from 32 kHz to the encoder's sample rate so each frame still covers
-    32 ms with a 10 ms hop.
+    We tried to match the original librosa call: 64 mel bands, power spectrogram, no log.
+    The original ran at 32 kHz, but our encoders run at 16 kHz (Dasheng, BEATs) or 48 kHz
+    (CLAP), so the window and hop are scaled to keep the same timing: 32 ms windows every
+    10 ms. f_max also has to stay under half the sample rate (8 kHz at 16 kHz).
     """
 
     def __init__(self, audio_args):
@@ -146,7 +147,8 @@ class AudioCollator:
     def __init__(self, config, preprocessor=None, with_specs=False):
         self.config = config
         self.preprocessor = preprocessor
-        # Training batches only: also return mel spectrograms for spectrogram noise.
+        # Only the training collator gets a spectrogram extractor (with_specs=True);
+        # validation doesn't need specs because the noise is only added during training.
         self.spec_extractor = SpecExtractor(config["audio_args"]) if with_specs else None
 
     def __call__(self, batch):
@@ -165,6 +167,8 @@ class AudioCollator:
             sample_keys.append(sample_key)
             captions.append(caption)
             names.append(name)
+            # We compute the spectrogram here, on the DataLoader workers (CPU), so the GPU
+            # doesn't have to. Every clip gets one, even duplicates, so specs line up with the batch.
             if self.spec_extractor is not None:
                 specs.append(self.spec_extractor(waveform))
             if sample_key in seen_keys:
@@ -201,6 +205,8 @@ class AudioCollator:
             "window_size": self.preprocessor.window_size,
         }
         if self.spec_extractor is not None:
+            # Clips have different lengths, so pad the spectrograms with zeros up to the
+            # longest one and remember each clip's real number of frames.
             spec_lengths = [spec.shape[1] for spec in specs]
             audio_batch["specs"] = torch.stack([
                 F.pad(spec, (0, max(spec_lengths) - spec.shape[1])) for spec in specs

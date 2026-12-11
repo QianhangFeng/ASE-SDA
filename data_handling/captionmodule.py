@@ -19,7 +19,9 @@ class Data_iter(pl.LightningDataModule):
         self.audio_config = resolve_audio_args(config)
         self.config["audio_args"] = self.audio_config
         self.collator = AudioCollator(self.config)
-        # Spectrogram noise is a training-only augmentation, so only training batches carry specs.
+        # The spectrogram noise is only used for training, so we make a second collator just
+        # for the training loader that also returns the specs. Validation keeps the plain one.
+        # (The encoder refactor had blocked use_spec here; we brought it back.)
         self.train_collator = AudioCollator(
             self.config, with_specs=config["data_args"].get("use_spec", False)
         )

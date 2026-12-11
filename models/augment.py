@@ -1,11 +1,19 @@
-"""Training-time augmentations from the paper, adapted to variable-length masked tokens.
+"""The two training-time tricks from the ASE-SDA paper, adapted to our pipeline.
 
-- Mixup (originally ``randperm_audio`` in the old token_encoder.py): each clip's audio tokens
-  are blended with another clip from the batch, ``x = lam * x + (1 - lam) * x[perm]`` with one
-  ``lam`` per batch drawn from an asymmetric Beta(0.4, 0.4), so ``lam`` is in [0.5, 1] and the
-  original clip dominates. Captions are not mixed.
-- Spectrogram noise: the clip's mel spectrogram is resized to the shape of its audio tokens
-  and added to them before the final projection into the decoder (training only).
+The original code assumed every clip was exactly 94 tokens long. Since the encoder
+refactor, clips have different lengths (padded + a mask), so both tricks had to be
+rewritten to respect the mask.
+
+1. Mixup (was randperm_audio in the old token_encoder.py): every clip gets blended with
+   another random clip from the same batch:  x = lam * x + (1 - lam) * x[other].
+   lam is always between 0.5 and 1, so the original clip is always the "main" sound and
+   the other clip just acts like background noise. The captions are NOT mixed, so the
+   model learns to describe the main sound and ignore the extra stuff.
+
+2. Spectrogram noise: the clip's mel spectrogram is stretched to the same shape as its
+   audio tokens and added on top of them right before the final projection into the
+   decoder. The paper treats this as a kind of "noise" that also gives the decoder some
+   low-level frequency information back. Only used during training.
 """
 
 from typing import Any, Dict, Iterable, Union
@@ -17,7 +25,12 @@ from torch.nn import functional as F
 
 
 def sample_lambda(alpha: float = 0.4, asymmetric: bool = True, size: Iterable[int] = ()) -> Tensor:
-    """Mixing ratio. With ``asymmetric`` it is always in [0.5, 1]."""
+    """Pick the mixing weight lam from a Beta(alpha, alpha) distribution.
+
+    With alpha = 0.4 most values land close to 0 or 1, so most of the time the mix is
+    pretty light. asymmetric=True flips anything below 0.5, so lam is always in [0.5, 1].
+    (Same behaviour as the original sample_lambda in the ASE-SDA code.)
+    """
     size = torch.Size(size)
     dtype = torch.get_default_dtype()
     if alpha == 0.0:
@@ -33,7 +46,11 @@ def sample_lambda(alpha: float = 0.4, asymmetric: bool = True, size: Iterable[in
 
 def randperm_diff(size: int, device: Union[str, torch.device, None] = None,
                   generator: Union[None, int, torch.Generator] = None) -> Tensor:
-    """Random permutation with no fixed points, so no clip is mixed with itself."""
+    """Shuffle the batch indices so that no clip ends up paired with itself.
+
+    We just keep reshuffling until nothing is in its original spot. With batch size 8
+    this only takes a couple of tries.
+    """
     if size < 2:
         raise ValueError(f"Invalid argument {size=} < 2 for randperm_diff.")
     if isinstance(generator, int):
@@ -47,29 +64,41 @@ def randperm_diff(size: int, device: Union[str, torch.device, None] = None,
 
 
 def mask_aware_mixup(tokens: Tensor, mask: Tensor, alpha: float = 0.4):
-    """Mix padded token sequences [B, T, H] across the batch.
+    """Mixup for padded token sequences [B, T, H] with a mask [B, T].
 
-    Padded positions are zero, so where only the partner clip has tokens the result is
-    ``(1 - lam) * partner``. The returned mask is the union of both clips' masks.
-    Batches of one clip are returned unchanged.
+    The tricky part compared to the original: two clips can have different lengths.
+    Padded positions are zero, so if clip A is shorter than its partner B, the end of
+    the mixed clip is just (1 - lam) * B. We treat those positions as real (the mask
+    becomes A's mask OR B's mask), otherwise the model would ignore part of the mix.
+    One lam is used for the whole batch, like in the paper's code.
     """
+    # Can't mix a single clip with "another" one, so just return it untouched.
     if tokens.shape[0] < 2:
         return tokens, mask, None
     lam = sample_lambda(alpha, asymmetric=True).to(device=tokens.device, dtype=tokens.dtype)
     perm = randperm_diff(tokens.shape[0], tokens.device)
     mixed = tokens * lam + tokens[perm] * (1.0 - lam)
     mixed_mask = mask | mask[perm]
+    # Keep padding at exactly zero so it doesn't leak anything.
     return mixed.masked_fill(~mixed_mask.unsqueeze(-1), 0), mixed_mask, {"perm": perm, "lam": lam}
 
 
 def resize_spec(specs: Tensor, spec_lengths, token_lengths, width: int,
                 layout: str = "freq_as_tokens") -> Tensor:
-    """Resize each clip's mel spectrogram [n_mels, frames] to its own [T_i, width] and pad.
+    """Stretch each clip's mel spectrogram to the size of its own audio tokens.
 
-    ``freq_as_tokens`` reproduces the original code: mel bins are stretched over the token
-    axis and time over the feature axis. ``time_as_tokens`` aligns time with the tokens and
-    stretches the mel bins over the feature axis.
-    specs [B, n_mels, max_frames]; returns [B, max(token_lengths), width], zero past T_i.
+    specs is [B, n_mels, max_frames] (padded in the collator), and the result is
+    [B, max(token_lengths), width] with zeros after each clip's real length, so it can
+    be added straight onto the audio tokens.
+
+    Two ways to line them up (the paper mentions both):
+    - "freq_as_tokens" is what the original code actually does: the 64 mel bins get
+      stretched over the token axis and time gets stretched over the 768 features.
+      It looks a bit odd, but we keep it as the default to stay close to the paper.
+    - "time_as_tokens" is the more intuitive version: time lines up with the tokens and
+      the mel bins are stretched over the features.
+
+    We go clip by clip because every clip has a different number of frames and tokens.
     """
     if layout not in ("freq_as_tokens", "time_as_tokens"):
         raise ValueError(f"Unknown spec layout {layout!r}.")
@@ -77,12 +106,14 @@ def resize_spec(specs: Tensor, spec_lengths, token_lengths, width: int,
     max_tokens = max(int(t) for t in token_lengths)
     out = specs.new_zeros(batch, max_tokens, width)
     for i in range(batch):
+        # Cut off this clip's padding first, so it doesn't get stretched into the result.
         spec = specs[i, :, :int(spec_lengths[i])]  # [n_mels, frames]
         if layout == "time_as_tokens":
             spec = spec.transpose(0, 1)  # [frames, n_mels]
         tokens = int(token_lengths[i])
         if tokens == 0 or spec.numel() == 0:
             continue
+        # Treat the spectrogram like a 1-channel image and resize it with bilinear interpolation.
         out[i, :tokens] = F.interpolate(
             spec[None, None], size=(tokens, width), mode="bilinear", align_corners=False
         )[0, 0]

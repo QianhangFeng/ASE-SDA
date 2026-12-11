@@ -47,18 +47,23 @@ class BartCaptionModel(pl.LightningModule):
         dropout_rate = 0.5
 
         self.decoder_pretrained = config["text_decoder_args"].get("pretrained", False)
-        # Paper's mixup: blend each clip's tokens with another clip in the batch (training only).
-        # Applied to the semantic branch's input only; the raw audio tokens stay clean.
+        # The two augmentations from the paper (see models/augment.py for how they work).
+        # Mixup: blends each clip with another clip from the batch. In the original code it
+        # only touched the input of the semantic encoder and the raw audio stayed clean,
+        # so we do the same here (now the "semantic encoder" is the Q-Former).
         self.use_mixup = config.get("data_args", {}).get("mixup", False)
-        # Paper's spectrogram noise: added to the audio tokens before the final projection
-        # (training only; batches carry "specs" only when data_args.use_spec is true).
+        # Spectrogram noise: the training collator adds "specs" to the batch when
+        # data_args.use_spec is true. spec_layout decides how the spectrogram is lined up
+        # with the tokens before adding it.
         self.spec_layout = config.get("data_args", {}).get("spec_layout", "freq_as_tokens")
 
         token_args = config['token_encoder_args']
         hidden_size = token_args['hidden_size']
         decoder_width = config['text_decoder_args']['hidden_size']
-        # "bart": the paper-style semantic encoder (self-attention only).
-        # "qformer": learned queries cross-attend to the audio tokens (BLIP-2 Q-Former).
+        # Which "semantic encoder" to use:
+        #   "qformer" = our version, learned queries that cross-attend to the audio (BLIP-2 style)
+        #   "bart"    = the paper-style encoder (self-attention only), kept so we can still compare
+        # If the key is missing we fall back to "bart" so older configs/tests still work.
         self.token_encoder_type = token_args.get('type', 'bart')
         if self.token_encoder_type == 'qformer':
             self.qformer = QFormerEncoder(
@@ -67,8 +72,13 @@ class BartCaptionModel(pl.LightningModule):
                 audio_width=hidden_size,
                 hidden_size=hidden_size,
             )
-            # True: decoder sees [queries ; audio tokens] (like the paper's [h, s]); False: queries only.
+            # In the paper the decoder gets both the audio features (h) and the semantic
+            # features (s). We copy that by putting the query outputs and the audio tokens
+            # one after the other: [queries ; audio tokens]. Setting this to false gives a
+            # pure BLIP-2 style bottleneck where the decoder only sees the queries.
             self.use_audio_tokens = token_args.get('use_audio_tokens', True)
+            # The queries and audio tokens are stacked along the sequence (not the features
+            # like the old code), so the projection only needs 768 -> 768 instead of 1536 -> 768.
             self.token_proj = Projection(hidden_size, decoder_width, dropout_rate=dropout_rate)
         elif self.token_encoder_type == 'bart':
             self.token_proj = Projection(2*hidden_size, decoder_width, dropout_rate=dropout_rate)
@@ -160,29 +170,43 @@ class BartCaptionModel(pl.LightningModule):
         audio_embs, attention_mask = self.forward_encoder(audio_batch)
         if self.token_encoder_type == 'qformer':
             return self.encode_audio_qformer(audio_batch, audio_embs, attention_mask, training)
-        audio_mask = attention_mask  # each clip's own tokens (before mixup widens the mask)
+        # Baseline (paper-style) path. We keep a copy of each clip's real mask because mixup
+        # makes the mask wider, and the spectrogram should still match the clip's own length.
+        audio_mask = attention_mask
         token_input, token_mask = audio_embs, attention_mask
         if training and self.use_mixup:
             token_input, token_mask, _ = mask_aware_mixup(audio_embs, attention_mask)
-            attention_mask = token_mask  # positions only the partner clip has are valid too
+            attention_mask = token_mask  # spots that only the partner clip had are now "real" too
         token_embs = self.forward_token_encoder(token_input, token_mask)
         combined = torch.cat((token_embs, audio_embs), dim=-1)
         if training:
             spec_noise = self.spec_noise(audio_batch, audio_mask, audio_embs.shape[-1])
             if spec_noise is not None:
-                # As in the original code: the spectrogram is added to both halves of [semantic ; audio].
+                # The original code added the spectrogram to both halves of [semantic ; audio],
+                # so we do the same here.
                 combined = combined + torch.cat((spec_noise, spec_noise), dim=-1)
         context = self.token_proj(combined)  # [batch, max_tokens, decoder_width]
         return context.masked_fill(~attention_mask.unsqueeze(-1), 0), attention_mask
 
     def encode_audio_qformer(self, audio_batch, audio_embs, attention_mask, training):
+        """Our Q-Former path: audio tokens -> queries -> [queries ; audio] -> projection.
+
+        Returns the "memory" the decoder cross-attends to, plus its mask.
+        """
+        # Step 1: mixup (training only). Only the Q-Former sees the mixed audio, the raw
+        # audio tokens we pass to the decoder further down stay clean, like in the paper.
         qformer_input, qformer_mask = audio_embs, attention_mask
         if training and self.use_mixup:
             qformer_input, qformer_mask, _ = mask_aware_mixup(audio_embs, attention_mask)
+        # Step 2: the queries look at the audio and give us N summary vectors per clip.
         query_embs = self.qformer(qformer_input, qformer_mask)  # [batch, num_queries, hidden]
+        # Every query is always "real" (no padding), so its mask is all ones.
         query_mask = attention_mask.new_ones(query_embs.shape[:2])
+        # Step 3: build what the decoder will look at.
         if self.use_audio_tokens:
             audio_part = audio_embs
+            # Spectrogram noise goes on the audio tokens only (the paper's placement, right
+            # before the projection), so the queries never see it.
             if training:
                 spec_noise = self.spec_noise(audio_batch, attention_mask, audio_embs.shape[-1])
                 if spec_noise is not None:
@@ -191,11 +215,16 @@ class BartCaptionModel(pl.LightningModule):
             memory_mask = torch.cat((query_mask, attention_mask), dim=1)
         else:
             memory, memory_mask = query_embs, query_mask
+        # Step 4: project into the decoder's size and zero out padding positions.
         context = self.token_proj(memory)  # [batch, memory_len, decoder_width]
         return context.masked_fill(~memory_mask.unsqueeze(-1), 0), memory_mask
 
     def spec_noise(self, audio_batch, attention_mask, width):
-        """Mel spectrogram resized to each clip's tokens [B, T, width], or None if absent."""
+        """Turn the batch's mel spectrograms into noise with the same shape as the audio tokens.
+
+        Returns None when the batch has no specs, i.e. validation batches or runs with
+        use_spec turned off, so callers can just skip the addition.
+        """
         specs = audio_batch.get("specs")
         if specs is None:
             return None
@@ -269,7 +298,12 @@ class BartCaptionModel(pl.LightningModule):
         self.validation_step_outputs.clear()
 
     def save_captions(self, captions_preds, captions_gt, spiders):
-        """Write each validation epoch's predictions next to the references."""
+        """Save the captions from each validation epoch to a CSV so we can actually read them.
+
+        Before this, the captions only existed long enough to compute SPIDEr. Now each epoch
+        writes captions_epochXX.csv into the run's logging folder, with one column per beam
+        size (its SPIDEr is in the column name) and the 5 human captions next to them.
+        """
         log_dir = getattr(self.logger, "log_dir", None) if self._trainer is not None else None
         if not log_dir or not self.trainer.is_global_zero:
             return
@@ -289,7 +323,13 @@ class BartCaptionModel(pl.LightningModule):
                 )
 
     def parameter_groups(self):
-        """Q-Former (random init) gets optim_args.qformer_lr; everything else optim_args.lr."""
+        """Give the Q-Former its own learning rate.
+
+        The Q-Former and its queries start from random weights, and the config lr (4e-6)
+        is way too small for that, so they get optim_args.qformer_lr (1e-4 by default).
+        Everything else keeps optim_args.lr. The print is there so we can check in the
+        log that the split actually happened.
+        """
         base_lr = self.config['optim_args']['lr']
         trainable = [(n, p) for n, p in self.named_parameters() if p.requires_grad]
         if self.token_encoder_type != 'qformer':
