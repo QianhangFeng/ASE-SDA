@@ -42,7 +42,7 @@ def make_model(**token_overrides):
         "token_encoder_args": token_args,
         "text_decoder_args": {"name": "offline-tiny-bart", "hidden_size": HIDDEN, "pretrained": False},
         "data_args": {"mixup": True},
-        "optim_args": {},
+        "optim_args": {"lr": 4e-6, "qformer_lr": 1e-4},
     }
     backend = TinyBackend()
     real_audio_encoder = AudioEncoderModel
@@ -153,6 +153,15 @@ class QFormerCaptionFlowTests(unittest.TestCase):
         torch.testing.assert_close(plain[:, :NUM_QUERIES], noisy[:, :NUM_QUERIES])
         # queries are not affected by spec noise; the audio-token part is
         self.assertFalse(torch.allclose(plain[:, NUM_QUERIES:], noisy[:, NUM_QUERIES:]))
+
+    def test_qformer_learning_rate_group(self):
+        model = make_model()
+        groups = model.parameter_groups()
+        self.assertEqual([g["lr"] for g in groups], [1e-4, 4e-6])
+        qformer_ids = {id(p) for p in model.qformer.parameters()}
+        self.assertEqual({id(p) for p in groups[0]["params"]}, qformer_ids)
+        self.assertIn(id(model.qformer.query_tokens), qformer_ids)
+        self.assertTrue(qformer_ids.isdisjoint(id(p) for p in groups[1]["params"]))
 
     def test_queries_only(self):
         model = make_model(use_audio_tokens=False).eval()

@@ -1,3 +1,4 @@
+import csv
 import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -263,11 +264,45 @@ class BartCaptionModel(pl.LightningModule):
         spider = max(spiders)
 
         self.log("spider", value=spider, sync_dist=True)
+        self.save_captions(captions_preds, captions_gt, spiders)
 
         self.validation_step_outputs.clear()
 
+    def save_captions(self, captions_preds, captions_gt, spiders):
+        """Write each validation epoch's predictions next to the references."""
+        log_dir = getattr(self.logger, "log_dir", None) if self._trainer is not None else None
+        if not log_dir or not self.trainer.is_global_zero:
+            return
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, f"captions_epoch{self.current_epoch:02d}.csv")
+        ref_keys = sorted(k for k in captions_gt[0] if k.startswith("caption_"))
+        with open(path, "w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(
+                ["file_name"] + [f"beam{b}_spider_{s:.4f}" for b, s in zip((2, 3, 4), spiders)] + ref_keys
+            )
+            for row, refs in enumerate(captions_gt):
+                writer.writerow(
+                    [refs["file_name"]]
+                    + [preds[row]["caption_predicted"] for preds in captions_preds]
+                    + [refs[k] for k in ref_keys]
+                )
+
+    def parameter_groups(self):
+        """Q-Former (random init) gets optim_args.qformer_lr; everything else optim_args.lr."""
+        base_lr = self.config['optim_args']['lr']
+        trainable = [(n, p) for n, p in self.named_parameters() if p.requires_grad]
+        if self.token_encoder_type != 'qformer':
+            return [{"params": [p for _, p in trainable], "lr": base_lr}]
+        qformer_lr = self.config['optim_args'].get('qformer_lr', base_lr)
+        qformer = [p for n, p in trainable if n.startswith('qformer.')]
+        rest = [p for n, p in trainable if not n.startswith('qformer.')]
+        print(f"Optimizer groups: qformer {sum(p.numel() for p in qformer):,} params at lr {qformer_lr}; "
+              f"rest {sum(p.numel() for p in rest):,} params at lr {base_lr}")
+        return [{"params": qformer, "lr": qformer_lr}, {"params": rest, "lr": base_lr}]
+
     def configure_optimizers(self):
-        optimizer = get_optimizer(self.parameters(),
+        optimizer = get_optimizer(self.parameter_groups(),
                             lr=self.config['optim_args']['lr'],
                             betas=self.config['optim_args']['betas'],
                             eps=self.config['optim_args']['eps'],
