@@ -17,6 +17,7 @@ from models.audio_encoder_config import AudioEncoderConfig
 from models.audio_encoder import AudioEncoderModel
 from data_handling.aac_tokenizer import AACTokenizer
 from .token_encoder import TokenEncoder, Projection
+from .qformer_encoder import QFormerEncoder
 
 from tools.utils import decode_output
 token_path = Path(__file__).resolve().parents[1] / "settings" / "tokenizer.json"
@@ -45,8 +46,27 @@ class BartCaptionModel(pl.LightningModule):
 
         self.decoder_pretrained = config["text_decoder_args"].get("pretrained", False)
 
-        self.token_proj = Projection(2*config['token_encoder_args']['hidden_size'], config['text_decoder_args']['hidden_size'], dropout_rate=dropout_rate)
-        self.token_encoder = TokenEncoder(config)
+        token_args = config['token_encoder_args']
+        hidden_size = token_args['hidden_size']
+        decoder_width = config['text_decoder_args']['hidden_size']
+        # "bart": the paper-style semantic encoder (self-attention only).
+        # "qformer": learned queries cross-attend to the audio tokens (BLIP-2 Q-Former).
+        self.token_encoder_type = token_args.get('type', 'bart')
+        if self.token_encoder_type == 'qformer':
+            self.qformer = QFormerEncoder(
+                num_query_tokens=token_args.get('num_query_tokens', 32),
+                num_layers=token_args.get('qformer_layers', 2),
+                audio_width=hidden_size,
+                hidden_size=hidden_size,
+            )
+            # True: decoder sees [queries ; audio tokens] (like the paper's [h, s]); False: queries only.
+            self.use_audio_tokens = token_args.get('use_audio_tokens', True)
+            self.token_proj = Projection(hidden_size, decoder_width, dropout_rate=dropout_rate)
+        elif self.token_encoder_type == 'bart':
+            self.token_proj = Projection(2*hidden_size, decoder_width, dropout_rate=dropout_rate)
+            self.token_encoder = TokenEncoder(config)
+        else:
+            raise ValueError(f"Unknown token_encoder_args.type {self.token_encoder_type!r}; use 'bart' or 'qformer'.")
 
         # bart decoder
         decoder_name = config["text_decoder_args"]["name"]
@@ -65,7 +85,7 @@ class BartCaptionModel(pl.LightningModule):
         
         self.decoder.model.encoder = None
 
-        if self.freeze_token_encoder:
+        if self.freeze_token_encoder and self.token_encoder_type == 'bart':
             freeze(self.token_encoder)
             
         if self.freeze_decoder:
@@ -128,15 +148,28 @@ class BartCaptionModel(pl.LightningModule):
             
         return loss
 
-    def encode_audio(self, audio_batch):
+    def encode_audio(self, audio_batch, training=False):
         audio_embs, attention_mask = self.forward_encoder(audio_batch)
+        if self.token_encoder_type == 'qformer':
+            return self.encode_audio_qformer(audio_batch, audio_embs, attention_mask, training)
         token_embs = self.forward_token_encoder(audio_embs, attention_mask)
         combined = torch.cat((token_embs, audio_embs), dim=-1)
         context = self.token_proj(combined)  # [batch, max_tokens, decoder_width]
         return context.masked_fill(~attention_mask.unsqueeze(-1), 0), attention_mask
 
+    def encode_audio_qformer(self, audio_batch, audio_embs, attention_mask, training):
+        query_embs = self.qformer(audio_embs, attention_mask)  # [batch, num_queries, hidden]
+        query_mask = attention_mask.new_ones(query_embs.shape[:2])
+        if self.use_audio_tokens:
+            memory = torch.cat((query_embs, audio_embs), dim=1)  # [batch, num_queries + max_tokens, hidden]
+            memory_mask = torch.cat((query_mask, attention_mask), dim=1)
+        else:
+            memory, memory_mask = query_embs, query_mask
+        context = self.token_proj(memory)  # [batch, memory_len, decoder_width]
+        return context.masked_fill(~memory_mask.unsqueeze(-1), 0), memory_mask
+
     def forward(self, audio_batch, captions):
-        context, attention_mask = self.encode_audio(audio_batch)
+        context, attention_mask = self.encode_audio(audio_batch, training=True)
         return self.forward_decoder(captions, context, attention_mask)
 
     def training_step(self, batch, batch_idx, dataloader_idx=None):

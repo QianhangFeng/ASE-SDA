@@ -60,8 +60,12 @@ audio_encoder_args:
   cache_dir: null # persistent raw-backbone-feature cache when freeze is true
 
 token_encoder_args:
+  type: qformer             # qformer | bart (bart = paper-style self-attention semantic encoder)
   hidden_size: 768
-  max_position_embeddings: 8192
+  max_position_embeddings: 8192   # bart only: max audio tokens
+  num_query_tokens: 32      # qformer only
+  qformer_layers: 2         # qformer only
+  use_audio_tokens: true    # qformer only: decoder sees [queries ; audio tokens]; false = queries only
 
 text_decoder_args:
   name: "facebook/bart-base" # facebook/bart-base, llama
