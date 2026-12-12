@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -54,15 +55,81 @@ def bundled_java(home):
     return home / JAVA_DIR / "bin" / java
 
 
-def java_version(java):
+def java_probe(java, option):
     try:
-        version = subprocess.run(
-            [str(java), "-version"], capture_output=True, text=True, errors="replace",
+        result = subprocess.run(
+            [str(java), option], capture_output=True, text=True, errors="replace",
             check=True, timeout=15,
         )
+    except PermissionError:
+        # Inaccessible does not mean broken; rerunning setup won't fix an ACL.
+        raise
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout).strip() or f"exit status {error.returncode}"
+        raise RuntimeError(f"Java at {java} failed {option}: {detail}") from error
     except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f"Cannot run Java at {java}. Run {SETUP_COMMAND}.") from error
-    return version.stderr + version.stdout
+        raise RuntimeError(f"Cannot run Java at {java} with {option}: {error}") from error
+    return result.stderr + result.stdout
+
+
+def regular_file(path):
+    """Treat a missing path differently from one we cannot inspect."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def validate_java(java, *, bundled=False):
+    if not regular_file(java):
+        raise RuntimeError(f"Missing Java executable: {java}")
+    version = java_probe(java, "-version")
+    major = re.search(r'version\s+"(?:1\.)?(\d+)', version)
+    if major is None or not 8 <= int(major[1]) <= 14:
+        raise RuntimeError(
+            f"SPICE needs Java 8-14 for Nashorn, but {java} reports {version.splitlines()[:1]}"
+        )
+    if bundled and not re.search(rf"\bbuild {re.escape(TEMURIN_VERSION)}\+{TEMURIN_BUILD}\b", version):
+        raise RuntimeError(f"Unexpected bundled Java build at {java}; expected {TEMURIN_VERSION}+{TEMURIN_BUILD}")
+    if int(major[1]) >= 9:
+        modules = java_probe(java, "--list-modules")
+        if not re.search(r"^jdk\.scripting\.nashorn(?:@|$)", modules, re.M):
+            raise RuntimeError(f"Java at {java} does not include the Nashorn module required by SPICE")
+
+
+def java_access_error(java, error):
+    return RuntimeError(
+        f"Cannot access or execute Java at {java}: {error}. Restore read and execute access "
+        "to the runtime directory for the account running caption evaluation, or explicitly "
+        "select a readable Java 11 executable with ASE_SDA_JAVA."
+    )
+
+
+def explicit_java():
+    return os.environ.get("ASE_SDA_JAVA") or os.environ.get("SPICE_JAVA")
+
+
+def find_java(home, *, override, system_java=False):
+    use_bundled = not override and not system_java
+    if use_bundled:
+        java = bundled_java(home)
+    else:
+        choice = os.path.expanduser(override or "java")
+        # An explicit path must be probed directly; which() hides access errors.
+        java = choice if os.path.dirname(choice) else shutil.which(choice)
+        if not java:
+            raise RuntimeError(
+                f"Java executable {choice!r} was not found on PATH. Set ASE_SDA_JAVA to the Java 11 executable."
+            )
+        java = Path(java)
+    try:
+        validate_java(java, bundled=use_bundled)
+        return str(java.resolve())
+    except PermissionError as error:
+        raise java_access_error(java, error) from error
+    except RuntimeError as error:
+        action = f"Run {SETUP_COMMAND}" if use_bundled else "Select a compatible Java 11 with ASE_SDA_JAVA"
+        raise RuntimeError(f"{error}. {action}.") from error
 
 
 def java_download():
@@ -79,20 +146,15 @@ def java_download():
     return url, JAVA_X64_SHA256.get(system) if machine == "x64" else None
 
 
-def bundled_java_is_usable(java):
-    try:
-        return java.is_file() and is_bundled_java_version(java_version(java))
-    except RuntimeError:
-        return False
-
-
-def is_bundled_java_version(version):
-    return re.search(rf"\bbuild {re.escape(TEMURIN_VERSION)}\+{TEMURIN_BUILD}\b", version) is not None
-
-
 def install_java(home, work):
     target = bundled_java(home)
-    if bundled_java_is_usable(target):
+    try:
+        validate_java(target, bundled=True)
+    except PermissionError as error:
+        raise java_access_error(target, error) from error
+    except RuntimeError:
+        pass
+    else:
         return
     url, checksum = java_download()
     if checksum is None:
@@ -103,7 +165,8 @@ def install_java(home, work):
             raise RuntimeError(f"Missing or invalid SHA-256 checksum for {url}")
         checksum = match[1]
     archive = home / "downloads" / url.rsplit("/", 1)[-1]
-    print(f"Downloading Temurin {TEMURIN_VERSION}+{TEMURIN_BUILD} JRE ...", flush=True)
+    print(f"Preparing Temurin {TEMURIN_VERSION}+{TEMURIN_BUILD} JRE; reusing a verified installer if present ...",
+          flush=True)
     download_verified(url, archive, checksum)
     unpacked = work / "jre"
     if archive.suffix == ".zip":
@@ -116,8 +179,12 @@ def install_java(home, work):
     java = next(iter(unpacked.glob(f"*/bin/{java_name}")), None)
     if java is None:
         java = next(iter(unpacked.glob(f"*/Contents/Home/bin/{java_name}")), None)
-    if java is None or not bundled_java_is_usable(java):
-        raise RuntimeError(f"The Java runtime from {archive.name} could not be started.")
+    if java is None:
+        raise RuntimeError(f"No Java executable found in {archive.name}.")
+    try:
+        validate_java(java, bundled=True)
+    except PermissionError as error:
+        raise java_access_error(java, error) from error
     install_dir = home / JAVA_DIR
     previous = work / "previous-jre"
     if install_dir.exists():
@@ -155,29 +222,55 @@ def wheel_caption_assets():
     return assets
 
 
-def matches_digest(path, expected, algorithm="sha256"):
-    return path.is_file() and file_digest(path, algorithm) == expected
+def asset_problem(path, expected, algorithm="sha256"):
+    """Report repairable failures, but never classify denied access as damage."""
+    try:
+        if regular_file(path):
+            if file_digest(path, algorithm) == expected:
+                return None
+            return f"checksum mismatch: {path}"
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        detail = f"[Errno {error.errno}] {error.strerror}" if error.errno is not None else str(error)
+        raise RuntimeError(
+            f"inaccessible: {path} ({detail}). Restore file access for the account running caption evaluation."
+        ) from error
+    return f"missing or not a regular file: {path}"
 
 
-def install_spice(home, work):
+def spice_repairs(home):
+    """Plan repairs before writing or fetching anything; reuse verified assets."""
     coco = coco_package()
+    copies = []
+    downloads = []
     for relative, checksum in wheel_caption_assets().items():
         source = coco / relative
-        if not matches_digest(source, checksum):
+        problem = asset_problem(source, checksum)
+        if problem:
             raise RuntimeError(
-                f"Missing or corrupt wheel resource {source}. "
+                f"Invalid wheel resource ({problem}). "
                 "Run uv sync --locked --reinstall-package pycocoevalcap."
             )
         if relative.startswith("spice/"):
             target = home / relative
-            if not matches_digest(target, checksum):
-                target.parent.mkdir(parents=True, exist_ok=True)
-                temporary = work / source.name
-                shutil.copyfile(source, temporary)
-                temporary.replace(target)
+            if asset_problem(target, checksum):
+                copies.append((source, target))
     for jar, checksum in CORENLP_JARS.items():
-        download_verified(f"{CORENLP_BASE}/{jar}", home / "spice" / "lib" / jar, checksum,
-                          algorithm="sha1")
+        target = home / "spice" / "lib" / jar
+        if asset_problem(target, checksum, "sha1"):
+            downloads.append((target, checksum))
+    return copies, downloads
+
+
+def install_spice(work, copies, downloads):
+    for source, target in copies:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = work / source.name
+        shutil.copyfile(source, temporary)
+        temporary.replace(target)
+    for target, checksum in downloads:
+        download_verified(f"{CORENLP_BASE}/{target.name}", target, checksum, algorithm="sha1")
 
 
 def main(argv=None):
@@ -188,17 +281,21 @@ def main(argv=None):
     try:
         home = evaluation_home()
         if not args.check:
-            coco_package()
             home.mkdir(parents=True, exist_ok=True)
             with FileLock(str(home / ".setup.lock"), timeout=60):
+                override = explicit_java()
+                use_external_java = args.system_java or override
+                if use_external_java:
+                    find_java(home, override=override, system_java=args.system_java)
+                copies, downloads = spice_repairs(home)
                 # Moving a file out of TemporaryDirectory on Windows can keep
                 # the private staging ACL. Inherit the destination's ACL instead.
                 work = home / f".setup-{uuid4().hex}"
                 work.mkdir()
                 try:
-                    if not args.system_java:
+                    if not use_external_java:
                         install_java(home, work)
-                    install_spice(home, work)
+                    install_spice(work, copies, downloads)
                 finally:
                     shutil.rmtree(work)
 

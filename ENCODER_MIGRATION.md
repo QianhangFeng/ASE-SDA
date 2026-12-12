@@ -139,12 +139,65 @@ were removed; reconstruct caches locally when moving to a differently located
 checkout. The original path, size, and modification time remain as provenance.
 Offline loading does not inspect the WAV or checkpoint bytes and cannot detect
 replaced input files. Use `--overwrite` after changing inputs, and include
-`checkpoint_sha256` for custom BEATs weights. Previous unpinned default
-CLAP/Dasheng caches cannot be authenticated as the pinned models: re-extract
-those caches rather than relabeling them. An existing cache made with an
+`checkpoint_sha256` for custom BEATs weights. Do not relabel unpinned archives
+based on their model names; use the audited migration below only when the
+historical fingerprints match. An existing cache made with an
 explicit model override or BEATs checkpoint path keeps its old identity if the
 same settings are used. Migration also recognizes older explicit paths hashed
 with checkpoint size and modification time when those original statistics match.
+
+### Audited pre-pinning Clotho archives
+
+The pre-pinning archives from the `f1f007c` extraction pipeline use the same
+consolidated format and per-clip schema as current archives. Their identities
+are different: Dasheng and CLAP recorded an unspecified Hub revision and no
+artifact hashes; BEATs recorded an explicit path rather than the pinned
+checkpoint and source hashes. The older staging identities also hashed
+checkpoint size and modification time (null for the Hub encoders). The generic
+`--migrate-only` command does not establish this provenance and cannot move
+these stages onto the current pinned defaults.
+
+For the audited archives, the historical backbone digests were reproduced
+exactly using the old adapter source bytes, the underlying model source, and
+the ordered state tensors loaded from the current checksum-verified model
+files. The historical frontend fingerprints reproduced exactly from the
+current recipes with the Hub revisions cleared; audio preparation and the
+feature forward path were unchanged. A real-FP32 replay sampled three
+eight-clip batches per encoder and split near the shortest, median, and longest
+cached lengths. Input waveform hashes, shapes and window geometry matched
+for all 216 records. CLAP and BEATs were bitwise identical for all 72 clips
+each; Dasheng was bitwise identical for 67 of 72, with a maximum absolute
+difference of 0.00002468 across the other five. That agreement, together with
+the exact source/weight and frontend evidence, supports reusing the tensors.
+
+Run the release-specific migration in the original checkout (audio lookup
+IDs contain the absolute WAV path). It only accepts the audited code,
+dependency versions, pinned defaults, and per-record fingerprints. It reads
+neither WAVs nor per-audio stages and initializes no audio encoder. It
+preserves the original per-clip provenance, records the source archive
+generation and the compatible pinned extraction settings, and checks exact
+tensor bytes and ZIP CRC before publishing to a separate root.
+
+```sh
+uv run --no-sync -m tools.migrate_audio_features --source-cache-dir outputs/audio_features --cache-dir outputs/audio_features_pinned
+uv run --no-sync -m tools.cache_audio_features --cache-dir outputs/audio_features_pinned --check --check-crc
+uv run --no-sync lightningTrain.py --feature-mode offline --offline-cache-root outputs/audio_features_pinned
+```
+
+The migration needs room for a second copy of the consolidated archives
+(about 31.08 GiB for these nine) on a filesystem supporting hard links (such
+as NTFS or ext4). It will not replace an existing destination archive. After
+an interruption, rerun with `--encoder` and `--split` for the missing archives.
+If provenance cannot be authenticated, extract the affected encoder and split
+into a new cache root instead of overriding the checks.
+
+The 17,787 primary stages were individually CRC-checked and their tensors and
+metadata compared to their corresponding historical archive records. They are
+an independent backup, not a training dependency. After verifying the
+consolidated archives, removing those stages would recover about 31.10 GiB in
+logical file size. Keep them if you want the per-clip backup or a source for a
+future repack. The separate older `outputs/offline_feature_cache` is not that
+backup; its tensors differ.
 
 ## Train and validate from cached features
 
