@@ -1,0 +1,137 @@
+[project]
+name = "ase-sda"
+version = "0.1.0"
+description = "Audio captioning experiments with offline audio feature extraction"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "einops==0.8.2",
+    "librosa==1.0.1",
+    "loguru==0.8.0",
+    "numpy==2.5.5",
+    "pandas==3.1.2",
+    "pytorch-lightning==2.6.6",
+    "ruamel-yaml==0.19.1",
+    "soundfile==0.14.0",
+    "tokenizers==0.21.4",
+    "torch==2.11.0+cu128",
+    "torchaudio==2.11.0+cu128",
+    "torchcodec==1.0.0",
+    "torchlibrosa==0.1.0",
+    "torchvision==0.26.0+cu128",
+    "transformers==4.55.4",
+    "warmup-scheduler==0.3",
+]
+
+# Packages present in the original .venv but not needed by the training entry
+# points. Include this group to reproduce that environment exactly.
+[dependency-groups]
+venv-snapshot = [
+    "annotated-doc==0.0.7",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "click==8.5.1",
+    "h11==0.16.0",
+    "hf-xet==1.8.2",
+    "httpcore2==2.18.1",
+    "httpx2==2.18.1",
+    "markdown-it-py==4.3.0",
+    "mdurl==0.1.2",
+    "pip==26.2.2",
+    "pydantic==2.14.4",
+    "pydantic-core==2.50.5",
+    "pygments==2.21.0",
+    "rich==15.0.0",
+    "shellingham==1.5.4",
+    "tomlkit==0.15.3",
+    "truststore==0.10.5",
+    "typer==0.29.3",
+    "typing-inspection==0.4.5",
+]
+
+# This project is run from its repository root, not installed as a package.
+[tool.uv]
+package = false
+default-groups = ["venv-snapshot"]
+# Preserve the transitive versions in the existing Python 3.12 .venv.
+constraint-dependencies = [
+    "aiohappyeyeballs==2.7.1",
+    "aiohttp==3.14.5",
+    "aiosignal==1.4.0",
+    "annotated-doc==0.0.7",
+    "annotated-types==0.8.0",
+    "anyio==4.16.0",
+    "attrs==26.1.0",
+    "certifi==2026.11.20",
+    "cffi==2.1.1",
+    "charset-normalizer==3.5.3",
+    "click==8.5.1",
+    "cloudpickle==3.1.3",
+    "colorama==0.4.6",
+    "decorator==5.3.2",
+    "filelock==4.5.0",
+    "frozenlist==1.8.0",
+    "fsspec==2026.9.0",
+    "h11==0.16.0",
+    "hf-xet==1.8.2",
+    "httpcore2==2.18.1",
+    "httpx2==2.18.1",
+    "huggingface-hub==0.36.2",
+    "idna==3.22",
+    "jinja2==3.1.6",
+    "joblib==1.6.0",
+    "lazy-loader==0.6",
+    "lightning-utilities==0.15.3",
+    "llvmlite==0.50.0",
+    "markdown-it-py==4.3.0",
+    "markupsafe==3.0.4",
+    "mdurl==0.1.2",
+    "mpmath==1.3.0",
+    "msgpack==1.2.4",
+    "multidict==7.2.1",
+    "narwhals==2.31.0",
+    "networkx==3.7",
+    "numba==0.68.1",
+    "packaging==26.4",
+    "pillow==13.0.0",
+    "platformdirs==4.14.10",
+    "pooch==1.9.0",
+    "propcache==0.5.4",
+    "pycparser==3.12",
+    "pydantic==2.14.4",
+    "pydantic-core==2.50.5",
+    "pygments==2.21.0",
+    "python-dateutil==4.0.0",
+    "pyyaml==6.0.4",
+    "regex==2026.12.10",
+    "requests==2.34.2",
+    "rich==15.0.0",
+    "safetensors==0.8.0",
+    "scikit-learn==1.10.0",
+    "scipy==1.18.1",
+    "setuptools==78.1.0",
+    "shellingham==1.5.4",
+    "soxr==1.2.0",
+    "sympy==1.14.0",
+    "threadpoolctl==3.8.0",
+    "tomlkit==0.15.3",
+    "torchmetrics==1.9.0",
+    "tqdm==4.70.1",
+    "truststore==0.10.5",
+    "typer==0.29.3",
+    "typing-extensions==4.16.0",
+    "typing-inspection==0.4.5",
+    "tzdata==2026.6",
+    "urllib3==2.8.0",
+    "win32-setctime==1.2.1",
+    "yarl==1.25.1",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
