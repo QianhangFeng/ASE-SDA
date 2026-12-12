@@ -219,12 +219,14 @@ class OfflineAudioCollator:
     """Pad cached, unprojected tokens without running an audio preprocessor."""
 
     def __init__(self, config, with_specs=False):
-        self.spec_extractor = SpecExtractor(config["audio_args"]) if with_specs else None
+        # Online-only augmentation flags must not construct a spectrogram
+        # extractor or require a waveform in offline mode.
+        self.spec_extractor = None
 
     def __call__(self, batch):
         if not batch:
             return None, None, None
-        features, captions, names, specs = [], [], [], []
+        features, captions, names = [], [], []
         for record, caption, name, _ in batch:
             feature = record["features"]
             if feature.ndim != 2 or feature.shape[0] == 0:
@@ -232,16 +234,8 @@ class OfflineAudioCollator:
             features.append(feature.to(torch.float32))
             captions.append(caption)
             names.append(name)
-            if self.spec_extractor is not None:
-                specs.append(self.spec_extractor(record["waveform"]))
         lengths = torch.tensor([feature.shape[0] for feature in features])
         raw = torch.nn.utils.rnn.pad_sequence(features, batch_first=True)
         mask = torch.arange(raw.shape[1])[None, :] < lengths[:, None]
         audio_batch = {"raw_features": raw, "attention_mask": mask}
-        if specs:
-            spec_lengths = [spec.shape[1] for spec in specs]
-            audio_batch["specs"] = torch.stack([
-                F.pad(spec, (0, max(spec_lengths) - spec.shape[1])) for spec in specs
-            ])
-            audio_batch["spec_lengths"] = spec_lengths
         return audio_batch, captions, names

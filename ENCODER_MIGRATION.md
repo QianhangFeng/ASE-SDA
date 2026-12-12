@@ -3,7 +3,7 @@
 CLAP, Dasheng, and BEATs expose variable-length, unprojected token sequences. Both feature modes feed the same trainable width projection, semantic network (Q-Former or BART token encoder), and BART decoder:
 
 - **Online** (`audio_encoder_args.feature_mode: online`, the default): the dataset loads audio, the DataLoader preprocesses it, and the backbone runs during each batch. The older optional `audio_encoder_args.cache_dir` is a lazy cache for a *loaded, frozen* backbone; it does not eliminate backbone construction or preprocessing.
-- **Offline** (`feature_mode: offline`): a separate extraction job saves one `[num_tokens, embedding_dim]` tensor per audio and encoder, *before* the trainable projection. The training dataset reads these tensors directly, pads them dynamically, and supplies a Boolean token mask. No pretrained audio backbone or model-specific feature extractor is constructed in this mode. The projection and all downstream modules remain trainable. With `data_args.use_spec: true`, training still reads waveforms to compute the original spectrogram-noise augmentation; validation and testing do not.
+- **Offline** (`feature_mode: offline`): a separate extraction job saves one `[num_tokens, embedding_dim]` tensor per audio and encoder, *before* the trainable projection. The dataset reads these tensors directly, pads them dynamically, and supplies a Boolean token mask. No WAV, pretrained audio backbone, model-specific feature extractor, or spectrogram is accessed during training, validation, or evaluation. The projection and all downstream modules remain trainable. Offline mode ignores `random_crop`, `mixup`, and `use_spec`; ordinary model dropout is unchanged.
 
 | Encoder | Sample rate | Window and valid-token policy | Saved feature layout |
 | --- | ---: | --- | --- |
@@ -11,7 +11,38 @@ CLAP, Dasheng, and BEATs expose variable-length, unprojected token sequences. Bo
 | Dasheng (`mispeech/dasheng-base`) | 16 kHz | Mel frames split at configured `target_length`; valid patch count follows checkpoint patch size and stride | `[time patches, embed_dim]` |
 | BEATs (official pretrained `.pt`) | 16 kHz | Full clip by default, or `beats_window_seconds` windows; incomplete time patches are excluded | `[time patches × frequency patches, encoder_embed_dim]`, time-major and frequency-minor |
 
-CLAP's frequency patches are **tokens in the cache**, not folded into its saved embedding dimension. For the existing caption architecture, they are grouped back into one time token immediately before the trainable width projection, preserving the original projection shape and downstream token count. No valid native tokens are pooled, compressed, or arbitrarily truncated in the cache. Ordered window features are concatenated per audio. Cache metadata includes per-window token offsets/counts, valid input units, time/frequency patch counts, patch size where applicable, and flatten order, supporting later frequency pooling or token compression. `audio_args.max_duration_seconds: null` preserves the full clip; a duration cap intentionally caches only that crop. `random_crop: true` is incompatible with reusable offline features.
+CLAP's frequency patches are **tokens in the cache**, not folded into its saved embedding dimension. For the existing caption architecture, they are grouped back into one time token immediately before the trainable width projection, preserving the original projection shape and downstream token count. No valid native tokens are pooled, compressed, or arbitrarily truncated in the cache. Ordered window features are concatenated per audio. Cache metadata includes per-window token offsets/counts, valid input units, time/frequency patch counts, patch size where applicable, and flatten order. `audio_args.max_duration_seconds: null` preserves the full clip; a duration cap intentionally caches only that crop. Offline mode ignores `random_crop`; extraction must use a deterministic crop policy.
+
+## Audited encoder tensors and masks
+
+Here `W` is the number of windows, `B` is the number of clips, `T` is a window's
+time-patch count, `N` is the valid time-patch count across a clip, and `L` is the
+longest downstream sequence in a batch. The dimensions below are from the local
+pretrained checkpoints and default `hidden_size: 768`; another checkpoint may
+have different geometry. The cache stores **all valid native patches**, before
+the trainable downstream projection.
+
+| Encoder | Input to backbone and preprocessing | Raw backbone output; cached shape | Padding and valid-token mask | Downstream pooling/projection |
+| --- | --- | --- | --- | --- |
+| CLAP | Mono 48 kHz; each at-most-10-second window goes through `ClapFeatureExtractor` to `input_features [W,1,1001,64]` and `is_longer [W,1]`. | `audio_model.last_hidden_state [W,C,grouped_F,grouped_T]`; ungroup frequency and flatten time-major/frequency-minor to `[W,T*8,768]`. Cache `[N*8,768]`. Time patches represent chronological audio; eight frequency patches are distinct tokens within each time patch. | The frontend zero-pads short windows and exposes no backbone attention mask. The adapter estimates valid time patches from valid samples, retains whole frequency rows, and removes the invalid tail. After batch padding the raw mask is `bool [B,max(N*8)]`, `True=valid`. | Group each eight frequency patches by concatenation, **not averaging**, to `[B,L,6144]`; trainable `Linear(6144,768)`. Downstream mask is `bool [B,L]` with `True=valid`. |
+| Dasheng | Mono 16 kHz; 64-bin log-mel dB features (512-point FFT, 160-sample hop) in padded `[W,64,1008]` windows. | `AutoModel.hidden_states [W,T,768]`; cache `[N,768]`. Tokens cover time patches, with the mel frequency axis already represented inside each embedding. | Frontend zero-pads the final window; backbone has no attention-mask argument. Valid token count is `floor((valid_mel_frames-4)/4)+1` for patch size/stride 4. Batch mask is `bool [B,L]`, `True=valid`. | No pooling; `Identity` projection when raw and configured hidden widths are both 768 (otherwise a trainable linear width adapter). |
+| BEATs | Mono 16 kHz; normalized Kaldi 128-bin fbank, 25 ms frame/10 ms shift, padded `[W,frames,128]`. | Conv2d 16-by-16/stride-16 patches `[W,768,time_patches,8]`; official transformer output `[W,T*8,768]`, flattened time-major/frequency-minor; cache `[N*8,768]`. Time and frequency patches remain separate tokens. | Transformer receives `bool [W,T*8]` with `True=padding`, derived from `floor(valid_fbank_frames/16)` time patches and repeated for eight frequency patches. Invalid tail is removed before caching. Batch mask is `bool [B,L]`, `True=valid`. | No pooling; `Identity` projection at the local 768-to-768 width (otherwise a trainable width adapter). |
+
+The common downstream mask is passed as `True=valid` through collation and
+projection. Q-Former converts it to integer `1=valid, 0=padding` and then to
+its additive cross-attention mask; the BART semantic encoder and decoder also
+receive `1=valid`. Query tokens have an all-valid mask. No mask reversal or
+batch-broadcasting error was found in the audited path.
+
+`python -m tools.check_audio_equivalence --encoder <clap|dasheng|beats>` uses actual pretrained encoders,
+fixed preprocessing, and FP32 cache storage. It compares online and offline
+projected features and Boolean masks after deleting the source WAV. The local
+checks found maximum absolute feature difference `0` for Dasheng (valid token
+counts 25/12), CLAP (3/2 downstream time tokens; 24/16 raw patch tokens), and
+BEATs (48/24 patch tokens). CLAP and Dasheng can still mix zero-padded context
+into retained valid tokens **inside** their pretrained backbones because those
+frontends do not expose a native padding attention mask; this is an encoder
+limitation shared by online extraction and the saved offline features.
 
 ## Preflight before full extraction
 
@@ -44,11 +75,11 @@ PYTHONPATH=/path/to/unilm/beats:$PYTHONPATH python -m tools.cache_audio_features
 
 The layout is `<cache-dir>/<encoder>/<development|validation|evaluation>/<hash-prefix>/<audio-path-hash>.pt`. Each audio path is visited once per split despite Clotho's five captions per clip. On restart, valid records are skipped **before audio decoding**. Temporary files and atomic replacement protect completed records. Progress, elapsed time, errors, token-count min/median/p95/max, embedding dimensions, and file-size statistics are printed for each job; a nonzero exit signals failed files. `fp32` is the default storage precision; `fp16` and `bf16` are available. `--overwrite` recomputes matching files.
 
-Records identify the source by resolved path, size, and modification time, and store the extraction configuration fingerprint, backbone-weight digest, preprocessing fingerprint, tensor, and patch/window metadata. Offline loading checks the source and configuration identity without loading the backbone. A changed BEATs checkpoint size or modification time invalidates its cache; a mutable Hugging Face revision changing in place cannot be detected without loading its weights, so use `--overwrite` and prefer immutable revisions.
+Records identify the source by resolved path, and record its size and modification time at extraction for provenance. Offline loading checks the path and extraction configuration identity without probing the source or loading the backbone. It therefore cannot detect a source WAV or BEATs checkpoint changed after extraction; treat the cache as immutable, use `--overwrite` after changing inputs or weights, and prefer immutable Hugging Face revisions. BEATs caches written by older versions using checkpoint size/mtime in the identity require re-extraction under the current stable identity.
 
 ## Train and validate from cached features
 
-Set `audio_encoder_args.feature_mode: offline` and `audio_encoder_args.offline_cache_root` in [settings.yaml](./settings/settings.yaml), or use CLI overrides. Encoder, model ID/revision, BEATs checkpoint path, sample rate, window policy, and duration cap must match extraction. Missing or stale files fail loudly instead of silently encoding online. The current training dataset combines **development and validation** audio; its validation and test loaders both use **evaluation** audio, preserving existing split logic. Cache all three splits for full training and validation.
+Set `audio_encoder_args.feature_mode: offline` and `audio_encoder_args.offline_cache_root` in [settings.yaml](./settings/settings.yaml), or use CLI overrides. Encoder, model ID/revision, BEATs checkpoint identity, sample rate, window policy, and duration cap must match extraction. Missing or incompatible files fail loudly instead of silently encoding online. Training reads **development** cache only; validation/selection reads **validation** cache only; final evaluation reads **evaluation** cache only after validation has selected the best checkpoint. Cache all three splits for a full experiment.
 
 ```bash
 python lightningTrain.py --mode train --encoder clap --feature-mode offline --offline-cache-root outputs/audio_features --smoke
@@ -56,7 +87,7 @@ python lightningTrain.py --mode train --encoder dasheng --feature-mode offline -
 python lightningTrain.py --mode train --encoder beats --beats-checkpoint /path/to/BEATs_iter3.pt --feature-mode offline --offline-cache-root outputs/audio_features --smoke
 ```
 
-In offline mode, `--smoke` selects two cached audio files per split and runs one training batch plus one validation batch, including caption generation. It skips the full SPIDEr metric calculation, which is not needed to verify the pipeline. Run all three on actual data and checkpoints before a full experiment; remove `--smoke` for full training. `--mode validate` requires `--checkpoint` or `--init-weights` as in the online pipeline. `audio_encoder_args.freeze: false` cannot use offline mode, because backbone fine-tuning needs live forwards. `token_encoder_args.max_position_embeddings` still limits the BART-style semantic encoder; an overlong sequence raises an error rather than discarding tokens.
+In offline mode, `--smoke` selects two cached audio files per train/validation split and runs one training batch plus one validation batch, including caption generation. It skips full SPIDEr scoring and final evaluation; a smoke checkpoint is not a validation-selected best model. Run all three on actual data and checkpoints before a full experiment; remove `--smoke` for full training. `--mode validate` requires `--checkpoint` or `--init-weights`; `--mode evaluate` requires a validation-selected `--checkpoint`. `audio_encoder_args.freeze: false` cannot use offline mode, because backbone fine-tuning needs live forwards. `token_encoder_args.max_position_embeddings` still limits the BART-style semantic encoder; an overlong sequence raises an error rather than discarding tokens.
 
 The previous fixed 94-token interface is not used. CLAP's saved native patch-token layout is unfolded only for caching; the caption model retains its historical frequency-folded trainable projection. `--init-weights` warm-starts only compatible non-encoder tensors; use a same-architecture checkpoint to resume a full run.
 

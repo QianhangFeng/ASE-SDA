@@ -76,8 +76,9 @@ data/clotho/
 
 The `*_clotho_*_path` entries in `settings/settings.yaml` are resolved from
 the project root, regardless of the directory from which training is started.
-Absolute paths may instead be used for cluster data. Training uses Clotho
-development + validation; validation and testing use Clotho evaluation.
+Absolute paths may instead be used for cluster data. Training uses only Clotho
+development, checkpoint selection and early stopping use only validation, and
+final testing uses only evaluation after checkpoint selection is complete.
 
 ## 4. Encoder weights
 
@@ -125,5 +126,6 @@ On a Mac, Lightning uses the Apple GPU (MPS); set
 `PYTORCH_ENABLE_MPS_FALLBACK=1` so operations MPS lacks fall back to the CPU.
 
 A passing smoke run ends with `Trainer.fit stopped: max_epochs=1 reached`
-and saves `outputs/val_1_smoke_<encoder>_.../models/epoch=00-spider=<x>.ckpt`.
-SPIDEr is near 0 after 20 steps; the point is that every stage runs.
+and saves `outputs/val_1_smoke_<encoder>_.../models/last.ckpt`.
+Smoke mode runs caption generation but skips SPIDEr scoring, checkpoint selection,
+and held-out evaluation; the point is to verify the training and validation paths.

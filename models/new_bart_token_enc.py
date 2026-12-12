@@ -12,7 +12,7 @@ from transformers import BartForConditionalGeneration, BartConfig, BartTokenizer
 from transformers.modeling_outputs import BaseModelOutput
 
 from tools.optim_utils import get_optimizer
-from warmup_scheduler import GradualWarmupScheduler
+from tools.schedulers import build_scheduler
 
 from models.audio_encoder_config import AudioEncoderConfig
 from models.audio_encoder import AudioEncoderModel
@@ -63,7 +63,8 @@ class BartCaptionModel(pl.LightningModule):
         # Mixup: blends each clip with another clip from the batch. In the original code it
         # only touched the input of the semantic encoder and the raw audio stayed clean,
         # so we do the same here (now the "semantic encoder" is the Q-Former).
-        self.use_mixup = config.get("data_args", {}).get("mixup", False)
+        self.offline = config["audio_encoder_args"].get("feature_mode", "online") == "offline"
+        self.use_mixup = not self.offline and config.get("data_args", {}).get("mixup", False)
         # Spectrogram noise: the training collator adds "specs" to the batch when
         # data_args.use_spec is true. spec_layout decides how the spectrogram is lined up
         # with the tokens before adding it.
@@ -125,6 +126,16 @@ class BartCaptionModel(pl.LightningModule):
         self.loss_fct = nn.CrossEntropyLoss(ignore_index=-100, label_smoothing=0.2)
         
         self.validation_step_outputs = []
+        self.test_step_outputs = []
+        # Validation selects the decoding beam; evaluation must not tune it.
+        self.selected_beam_size = None
+
+    def on_save_checkpoint(self, checkpoint):
+        checkpoint["selected_beam_size"] = self.selected_beam_size
+
+    def on_load_checkpoint(self, checkpoint):
+        selected = checkpoint.get("selected_beam_size")
+        self.selected_beam_size = int(selected) if selected is not None else None
 
     def forward_encoder(self, audio_batch):
         return self.encoder(audio_batch)
@@ -237,6 +248,8 @@ class BartCaptionModel(pl.LightningModule):
         Returns None when the batch has no specs, i.e. validation batches or runs with
         use_spec turned off, so callers can just skip the addition.
         """
+        if self.offline:
+            return None
         specs = audio_batch.get("specs")
         if specs is None:
             return None
@@ -255,83 +268,134 @@ class BartCaptionModel(pl.LightningModule):
         if audio_batch is None or captions is None:
             return
         loss = self.forward(audio_batch, captions)
+        if self._trainer is not None:
+            batch_size = len(captions)
+            self.log("train_loss_step", loss, on_step=True, on_epoch=False,
+                     batch_size=batch_size)
+            self.log("train_loss_epoch", loss, on_step=False, on_epoch=True,
+                     batch_size=batch_size)
+            self.log("global_step", float(self.global_step), on_step=True,
+                     on_epoch=False, batch_size=batch_size)
         return loss
 
+    def on_train_batch_start(self, batch, batch_idx):
+        # Python floats avoid synchronizing a CUDA tensor for LR logging.
+        for index, group in enumerate(self.trainer.optimizers[0].param_groups):
+            name = group.get("name", f"group_{index}")
+            self.log(f"lr/{name}", group["lr"], on_step=True, on_epoch=False)
+
+    def on_train_epoch_end(self):
+        self.log("epoch", float(self.current_epoch), on_step=False, on_epoch=True)
+
    
-    def validation_step(self, batch, batch_idx):
+    def _evaluation_step(self, batch, stage):
         audio_batch, gt_captions, names = batch
         if audio_batch is None:
             return
+        if stage == "eval" and self.selected_beam_size is None:
+            raise RuntimeError(
+                "Evaluation requires a checkpoint with a validation-selected beam size."
+            )
+        context, attention_mask = self.encode_audio(audio_batch)
+        # Clotho provides five references per clip. A fixed reference makes the
+        # teacher-forced loss comparable across validation epochs.
+        loss_captions = [captions[0] if isinstance(captions, list) else captions
+                         for captions in gt_captions]
+        loss = self.forward_decoder(loss_captions, context, attention_mask)
+        self.log(f"{stage}_loss", loss, on_step=False, on_epoch=True,
+                 batch_size=len(names), sync_dist=True)
         pred_captions = []
-        encoder_context = self.encode_audio(audio_batch)
+        encoder_context = context, attention_mask
         
-        for beamsize in range(2, 5):
+        beam_sizes = (2, 3, 4) if stage == "val" else (self.selected_beam_size,)
+        for beamsize in beam_sizes:
             output = self.generate(encoder_context=encoder_context, num_beams=beamsize)
             pred_captions.append(output)
 
-        res = {'pred_captions': pred_captions, 'gt_captions': gt_captions, 'names': names}
-        self.validation_step_outputs.append(res)
+        res = {'pred_captions': pred_captions, 'gt_captions': gt_captions,
+               'names': names, 'beam_sizes': beam_sizes}
+        if stage == "val":
+            self.validation_step_outputs.append(res)
+        else:
+            self.test_step_outputs.append(res)
+
+    def validation_step(self, batch, batch_idx):
+        self._evaluation_step(batch, "val")
+
+    def test_step(self, batch, batch_idx):
+        self._evaluation_step(batch, "eval")
 
     def on_validation_epoch_end(self):
-        outputs = self.validation_step_outputs
+        self._score_epoch(self.validation_step_outputs, "val")
+
+    def on_test_epoch_end(self):
+        self._score_epoch(self.test_step_outputs, "eval")
+
+    def _score_epoch(self, outputs, stage):
         if not outputs:
             raise RuntimeError(
-                "No valid validation audio was loaded; check the dataset paths and files."
+                f"No valid {stage} audio was loaded; check the dataset paths and files."
             )
         if self.config.get("training", {}).get("smoke_test", False):
             # Generation has already run for every requested beam size. Full
             # SPIDEr metrics are unnecessary for a pipeline smoke check.
-            self.log("val_smoke_batches", len(outputs), sync_dist=True)
+            self.log(f"{stage}_smoke_batches", len(outputs), sync_dist=True)
             outputs.clear()
             return
 
         from eval_metrics import evaluate_metrics
 
-        pred_captions_2 = []
-        pred_captions_3 = []
-        pred_captions_4 = []
+        beam_sizes = outputs[0]['beam_sizes']
+        predictions_by_beam = [[] for _ in beam_sizes]
         gt_captions = []
         names = []
 
         for output in outputs:
-            pred_captions_2.extend(output['pred_captions'][0])
-            pred_captions_3.extend(output['pred_captions'][1])
-            pred_captions_4.extend(output['pred_captions'][2])
+            if output['beam_sizes'] != beam_sizes:
+                raise RuntimeError("Evaluation beam sizes changed during the epoch.")
+            for predictions, beam_predictions in zip(output['pred_captions'], predictions_by_beam):
+                beam_predictions.extend(predictions)
             gt_captions.extend(output['gt_captions'])
             names.extend(output['names'])
         
-        captions_pred_2, captions_gt = decode_output(pred_captions_2, gt_captions, names)
-        captions_pred_3, captions_gt = decode_output(pred_captions_3, gt_captions, names)
-        captions_pred_4, captions_gt = decode_output(pred_captions_4, gt_captions, names)
-
-        captions_preds = [captions_pred_2, captions_pred_3, captions_pred_4]
-
+        captions_preds = []
+        captions_gt = None
+        for predictions in predictions_by_beam:
+            captions_pred, captions_gt = decode_output(predictions, gt_captions, names)
+            captions_preds.append(captions_pred)
         metrics = [evaluate_metrics(captions_pred, captions_gt) for captions_pred in captions_preds]
         spiders = [metric['spider']['score'] for metric in metrics]
-        spider = max(spiders)
+        if stage == "val":
+            selected_index = max(range(len(spiders)), key=spiders.__getitem__)
+            self.selected_beam_size = beam_sizes[selected_index]
+            self.log("val_selected_beam_size", self.selected_beam_size, sync_dist=True)
+        else:
+            selected_index = 0
+        spider = spiders[selected_index]
 
-        self.log("spider", value=spider, sync_dist=True)
-        self.save_captions(captions_preds, captions_gt, spiders)
+        self.log(f"{stage}_spider", value=spider, sync_dist=True)
+        self.save_captions(captions_preds, captions_gt, spiders,
+                           beam_sizes=beam_sizes, stage=stage)
 
-        self.validation_step_outputs.clear()
+        outputs.clear()
 
-    def save_captions(self, captions_preds, captions_gt, spiders):
-        """Save the captions from each validation epoch to a CSV so we can actually read them.
+    def save_captions(self, captions_preds, captions_gt, spiders,
+                      beam_sizes=(2, 3, 4), stage="val"):
+        """Save generated captions and references to a stage-specific CSV.
 
-        Before this, the captions only existed long enough to compute SPIDEr. Now each epoch
-        writes captions_epochXX.csv into the run's logging folder, with one column per beam
-        size (its SPIDEr is in the column name) and the 5 human captions next to them.
+        Each scored epoch writes <stage>_captions_epochXX.csv into the run's
+        logging folder, with one column per tested beam size and five references.
         """
         log_dir = getattr(self.logger, "log_dir", None) if self._trainer is not None else None
         if not log_dir or not self.trainer.is_global_zero:
             return
         os.makedirs(log_dir, exist_ok=True)
-        path = os.path.join(log_dir, f"captions_epoch{self.current_epoch:02d}.csv")
+        path = os.path.join(log_dir, f"{stage}_captions_epoch{self.current_epoch:02d}.csv")
         ref_keys = sorted(k for k in captions_gt[0] if k.startswith("caption_"))
         with open(path, "w", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(
-                ["file_name"] + [f"beam{b}_spider_{s:.4f}" for b, s in zip((2, 3, 4), spiders)] + ref_keys
+                ["file_name"] + [f"beam{b}_spider_{s:.4f}" for b, s in zip(beam_sizes, spiders)] + ref_keys
             )
             for row, refs in enumerate(captions_gt):
                 writer.writerow(
@@ -351,13 +415,15 @@ class BartCaptionModel(pl.LightningModule):
         base_lr = self.config['optim_args']['lr']
         trainable = [(n, p) for n, p in self.named_parameters() if p.requires_grad]
         if self.token_encoder_type != 'qformer':
-            return [{"params": [p for _, p in trainable], "lr": base_lr}]
+            return [{"params": [p for _, p in trainable], "lr": base_lr,
+                     "name": "downstream"}]
         qformer_lr = self.config['optim_args'].get('qformer_lr', base_lr)
         qformer = [p for n, p in trainable if n.startswith('qformer.')]
         rest = [p for n, p in trainable if not n.startswith('qformer.')]
         print(f"Optimizer groups: qformer {sum(p.numel() for p in qformer):,} params at lr {qformer_lr}; "
               f"rest {sum(p.numel() for p in rest):,} params at lr {base_lr}")
-        return [{"params": qformer, "lr": qformer_lr}, {"params": rest, "lr": base_lr}]
+        return [{"params": qformer, "lr": qformer_lr, "name": "qformer"},
+                {"params": rest, "lr": base_lr, "name": "downstream"}]
 
     def configure_optimizers(self):
         optimizer = get_optimizer(self.parameter_groups(),
@@ -368,10 +434,20 @@ class BartCaptionModel(pl.LightningModule):
                             weight_decay=self.config['optim_args']['weight_decay'],
                             optimizer_name=self.config['optim_args']['optimizer_name'])
 
-        scheduler_temp = torch.optim.lr_scheduler.StepLR(optimizer, 10, 0.1)
-        scheduler_warmup = GradualWarmupScheduler(optimizer, multiplier=1, total_epoch=5, after_scheduler=scheduler_temp)
-        
-        return {"optimizer": optimizer, "lr_scheduler": scheduler_warmup}
+        options = self.config['optim_args']
+        interval = options.get('scheduler_interval', 'epoch')
+        if interval == 'step':
+            # The trainer estimate includes batch limits and gradient accumulation.
+            total_iterations = self.trainer.estimated_stepping_batches
+        else:
+            total_iterations = self.config['training']['epochs']
+        scheduler = build_scheduler(
+            optimizer, options, interval=interval, total_iterations=total_iterations
+        )
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {"scheduler": scheduler, "interval": interval, "frequency": 1},
+        }
 
     def generate(self,
                  audio_batch=None,

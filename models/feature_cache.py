@@ -71,7 +71,8 @@ class OfflineFeatureStore:
 
     Paths are indexed by the resolved source path, not a caption or waveform hash.
     This lets an offline dataset find a record without decoding or preprocessing
-    audio, while the recorded source size/mtime catches changed audio files.
+    audio. Source size/mtime are recorded at extraction for provenance; loading
+    never probes the source, which may be unavailable during offline training.
     """
 
     schema_version = 1
@@ -84,22 +85,17 @@ class OfflineFeatureStore:
         """Compute the lightweight extraction contract without loading a backbone."""
         args = config["audio_encoder_args"]
         audio = resolve_audio_args(config)
-        if audio.get("random_crop", False):
-            raise ValueError("Offline features require audio_args.random_crop: false.")
         arch = args["model_arch"]
         checkpoint = (
             Path(args["checkpoint_path"]).expanduser().resolve()
             if arch == "beats" and args.get("checkpoint_path") else None
         )
-        checkpoint_stat = checkpoint.stat() if checkpoint and checkpoint.is_file() else None
         settings = {
             "schema": OfflineFeatureStore.schema_version,
             "arch": arch,
             "model_name": args.get("model_name") or encoder_spec(arch)["model_name"],
             "revision": args.get("revision"),
             "checkpoint_path": str(checkpoint) if checkpoint else None,
-            "checkpoint_size": checkpoint_stat.st_size if checkpoint_stat else None,
-            "checkpoint_mtime_ns": checkpoint_stat.st_mtime_ns if checkpoint_stat else None,
             "beats_window_seconds": args.get("beats_window_seconds"),
             "sample_rate": audio["sr"],
             "max_duration_seconds": audio.get("max_duration_seconds"),
@@ -126,12 +122,11 @@ class OfflineFeatureStore:
         return self.root / encoder / split / key[:2] / f"{key}.pt"
 
     def load(self, encoder, split, audio_path, identity, expected_dim=None):
-        """Return a validated record, or None for missing/stale/damaged entries."""
+        """Return a validated record without accessing its source audio."""
         path = self.path_for(encoder, split, audio_path)
         if not path.is_file():
             return None
         try:
-            source, stat = self._source(audio_path)
             record = torch.load(path, map_location="cpu", weights_only=True)
         except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError):
             return None
@@ -141,9 +136,9 @@ class OfflineFeatureStore:
             record.get("schema_version") != self.schema_version,
             record.get("encoder") != encoder,
             record.get("split") != split,
-            record.get("source_path") != str(source),
-            record.get("source_size") != stat.st_size,
-            record.get("source_mtime_ns") != stat.st_mtime_ns,
+            record.get("source_path") != str(Path(audio_path).expanduser().resolve()),
+            not isinstance(record.get("source_size"), int),
+            not isinstance(record.get("source_mtime_ns"), int),
             record.get("identity") != identity,
         )):
             return None

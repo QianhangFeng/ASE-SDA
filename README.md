@@ -1,5 +1,8 @@
 # ASE-SDA: From Source Code to Training with Offline Features
 
+For the source-level findings, before/after data flow, encoder mask table, and
+executed verification, see [TRAINING_PIPELINE_AUDIT.md](./TRAINING_PIPELINE_AUDIT.md).
+
 This project performs automatic audio captioning with the Clotho dataset. Run all commands below from the **repository root**. The Git repository includes the `clotho_captions_*.csv` files for all three splits, but **does not include the audio, pretrained audio-model weights, or feature caches**.
 
 ## 1. Environment
@@ -67,7 +70,7 @@ Extraction uses CUDA when available and otherwise uses the CPU; pass `--device c
 
 The unprojected features for each audio file are saved as `.pt` files under `outputs/audio_features/<encoder>/<split>/<hash-prefix>/<audio-path-hash>.pt`. An audio clip's five captions share one feature record. A repeated run skips valid cached records; use `--overwrite` to recompute them. The script reports written, skipped, and failed counts, token lengths, dimensions, and other statistics. It exits with a nonzero status if any audio file fails.
 
-**Extraction and training must use the same encoder, model ID/revision, BEATs checkpoint, sample rate, and audio window/truncation settings.** If extraction uses `--model-name` for a local model, pass the same path to training with `--encoder-model`. Changing the source audio or relevant settings invalidates its cached record. Offline mode requires a frozen audio backbone and `audio_args.random_crop: false`. With the current default `data_args.use_spec: true`, training still reads waveforms for spectrogram augmentation, so “offline” does not mean that audio files are never read. See [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md) for more cache details.
+**Extraction and training must use the same encoder, model ID/revision, BEATs checkpoint identity, sample rate, and audio window/truncation settings.** If extraction uses `--model-name` for a local model, pass the same path to training with `--encoder-model`. Changing relevant settings invalidates its cached record. Offline mode requires a frozen audio backbone. It ignores audio-only augmentation settings (`random_crop`, `mixup`, and `use_spec`) and never reads WAV files or loads audio-backbone weights. A missing or incompatible cache record is an error, not an online fallback. See [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md) for cache details.
 
 ## 4. Train Using Precomputed Features
 
@@ -77,33 +80,35 @@ Preflight (only a few batches; **not a full training run**):
 uv run --locked lightningTrain.py --mode train --encoder dasheng --feature-mode offline --offline-cache-root outputs/audio_features --smoke --num-workers 0
 ```
 
-Full experiment (first extract the development, validation, and evaluation splits; install `coco_caption` and Java to enable SPIDEr validation):
+Full experiment (first extract all three splits; install `coco_caption` and Java to enable SPIDEr-based selection and final evaluation):
 
 ```powershell
 uv run --locked lightningTrain.py --mode train --encoder dasheng --feature-mode offline --offline-cache-root outputs/audio_features
 ```
 
-If the SPIDEr evaluation dependencies are not installed yet, you can temporarily use `--skip-validation`. This saves only the latest training state and cannot select the best model on the validation loader:
+If the SPIDEr dependencies are not installed yet, `--skip-validation` is available for diagnostic training only. It saves only the latest training state; it cannot select a best model or run the final evaluation:
 
 ```powershell
 uv run --locked lightningTrain.py --mode train --encoder dasheng --feature-mode offline --offline-cache-root outputs/audio_features --skip-validation
 ```
 
-Add `--epochs 3 --batch-size 2 --num-workers 0 --exp-name my_run` to override those defaults. To resume training from a Lightning checkpoint for the same encoder, pass `--checkpoint outputs/<run>/models/<checkpoint>.ckpt`. To run validation separately, use `--mode validate --checkpoint ...`. The `--init-weights` option transfers only compatible non-audio-encoder parameters; it does **not** restore the full training state.
+Add `--epochs 3 --batch-size 2 --num-workers 0 --exp-name my_run` to override those defaults. To resume training from a Lightning checkpoint for the same encoder, pass `--checkpoint outputs/<run>/models/<checkpoint>.ckpt`. To run validation separately, use `--mode validate --checkpoint ...`; to evaluate a validation-selected checkpoint separately, use `--mode evaluate --checkpoint ...`. A normal training run automatically loads its validation-selected best checkpoint for final evaluation, after fitting ends. The `--init-weights` option transfers only compatible non-audio-encoder parameters; it does **not** restore the full training state.
 
 ## 5. Experiment Settings, Logs, and Checkpoints
 
-The defaults are in [settings/settings.yaml](./settings/settings.yaml): experiment name `val_1`, random seed 42, 100 epochs, training and validation batch size 8, and 8 DataLoader workers. The default encoder is Dasheng with a frozen audio backbone. The semantic encoder is a two-layer Q-Former with 32 query tokens. Mixup and spectrogram augmentation are enabled during training. The optimizer is AdamW with a base learning rate of `4e-6`, a Q-Former learning rate of `1e-4`, and weight decay of `1e-6`. Training uses one device, automatically selects the accelerator, and uses 32-bit precision. The implemented learning-rate schedule is **StepLR (multiply by 0.1 every 10 epochs) with a 5-epoch warmup**. Although the configuration contains `scheduler: cosine`, the current implementation does not use that field to select a cosine scheduler.
+The defaults are in [settings/settings.yaml](./settings/settings.yaml): experiment name `val_1`, random seed 42, 100 epochs, training and validation batch size 8, and 8 DataLoader workers. The default encoder is Dasheng with a frozen audio backbone. The semantic encoder is a two-layer Q-Former with 32 query tokens. In online mode, mixup and spectrogram augmentation are enabled during training; offline mode disables both. The optimizer is AdamW with a base learning rate of `4e-6`, a Q-Former learning rate of `1e-4`, and weight decay of `1e-6`. Training uses one device, automatically selects the accelerator, and uses 32-bit precision. `optim_args.scheduler` selects `cosine` (default) or `step`; `scheduler_interval` selects epoch or optimizer-step updates. The default is a two-epoch linear warmup followed by cosine decay across the remaining epochs to `min_lr: 0`. For `step`, configure `step_size` and `gamma`; `min_lr` applies only to cosine. Scheduler and optimizer state are restored together when resuming a same-architecture Lightning checkpoint.
 
-Training combines Clotho **development + validation**. Both the validation and test loaders in the code use **evaluation**; there is no separately held-out test split beyond that loader behavior.
+The splits are disjoint by role: Clotho **development** is used only for optimization, **validation** for SPIDEr-based early stopping, beam-size selection, and best-checkpoint selection, and **evaluation** only once training and selection have completed. The validation-selected beam size is stored with the checkpoint, so evaluation does not tune decoding on held-out data. `--smoke` runs a one-epoch pipeline check without full SPIDEr scoring or final evaluation; it sets warmup length to zero for that one epoch only.
 
 Each run is written to `outputs/<exp_name>_<encoder>_lr_<lr>_batch_<batch-size>_seed_<seed>/`. For example, the default offline Dasheng run uses `outputs/val_1_dasheng_lr_4e-06_batch_8_seed_42/`. Its contents include:
 
 | Path | Contents |
 | --- | --- |
-| `models/epoch=XX-spider=Y.YYYY.ckpt` | With full validation, Lightning keeps the top two checkpoints by SPIDEr. Early stopping has a patience of 10 validation epochs. |
+| `models/epoch=XX-val_spider=Y.YYYY.ckpt` | With full validation, Lightning keeps the top two checkpoints by validation SPIDEr. Early stopping has a patience of 10 validation epochs. |
 | `models/last.ckpt` | With `--smoke` or `--skip-validation`, the last checkpoint is saved instead; SPIDEr is not computed or used to select a model. |
-| `logging/<exp_name>/version_N/metrics.csv` | Lightning CSVLogger metrics. Full validation primarily logs `spider`; the current training step does not log `train_loss`. |
-| `logging/<exp_name>/version_N/captions_epochXX.csv` | Generated captions from each full validation epoch. This file is not written for smoke runs or when validation is skipped. |
+| `logging/<exp_name>/version_N/metrics.csv` | Lightning CSVLogger training-step and epoch losses, validation loss/SPIDEr, parameter-group learning rates, global step, and epoch. |
+| `logging/<exp_name>/version_N/val_captions_epochXX.csv` | Generated captions from each full validation epoch. This file is not written for smoke runs or when validation is skipped. |
+| `evaluation/<exp_name>/version_N/metrics.csv` | Final evaluation metrics from the validation-selected best checkpoint, separate from training/validation logs. |
+| `evaluation/<exp_name>/version_N/eval_captions_epochXX.csv` | Final evaluation captions and references. |
 
 Logs from `--mode validate` go under `validation/` in the same experiment directory. Git ignores `outputs/`, including the feature cache and checkpoints, so back up any checkpoints you need to keep.

@@ -107,6 +107,7 @@ class OfflinePipelineTests(unittest.TestCase):
     def test_offline_captioner_never_constructs_audio_backbone_and_trains(self):
         config = {
             "audio_args": {"sr": 16000},
+            "data_args": {"mixup": True, "use_spec": True},
             "audio_encoder_args": {
                 "model_arch": "dasheng", "freeze": True,
                 "feature_mode": "offline", "offline_feature_dim": 4,
@@ -127,26 +128,30 @@ class OfflinePipelineTests(unittest.TestCase):
                          return_value=TinyTokenizer()),
         ):
             for arch in ("clap", "dasheng", "beats"):
-                config["audio_encoder_args"]["model_arch"] = arch
-                model = caption_module.BartCaptionModel(config)
-        backbone.assert_not_called()
-        audio_batch, captions, names, _, _ = self.offline_batch()
-        model.train()
-        loss = model.training_step((audio_batch, captions, names), 0)
-        self.assertTrue(torch.isfinite(loss))
-        loss.backward()
-        self.assertIsNotNone(model.encoder.projection.weight.grad)
-        self.assertIsNotNone(model.token_encoder.input_projection.layers[1].weight.grad)
-        self.assertIsNotNone(model.token_proj.layers[1].weight.grad)
-        self.assertIsNotNone(model.decoder.lm_head.weight.grad)
+                with self.subTest(arch=arch):
+                    config["audio_encoder_args"]["model_arch"] = arch
+                    model = caption_module.BartCaptionModel(config)
+                    self.assertFalse(model.use_mixup)
+                    audio_batch, captions, names, _, _ = self.offline_batch()
+                    model.train()
+                    with patch.object(caption_module, "mask_aware_mixup",
+                                      side_effect=AssertionError("mixup executed")):
+                        loss = model.training_step((audio_batch, captions, names), 0)
+                    self.assertTrue(torch.isfinite(loss))
+                    loss.backward()
+                    self.assertIsNotNone(model.encoder.projection.weight.grad)
+                    self.assertIsNotNone(model.token_encoder.input_projection.layers[1].weight.grad)
+                    self.assertIsNotNone(model.token_proj.layers[1].weight.grad)
+                    self.assertIsNotNone(model.decoder.lm_head.weight.grad)
 
-        model.eval()
-        with torch.inference_mode():
-            context, mask = model.encode_audio(audio_batch)
-            self.assertEqual(tuple(mask.shape), (2, 4))
-            self.assertEqual(model.generate(
-                encoder_context=(context, mask), num_beams=2, max_length=5,
-            ), ["decoded", "decoded"])
+                    model.eval()
+                    with torch.inference_mode():
+                        context, mask = model.encode_audio(audio_batch)
+                        self.assertEqual(tuple(mask.shape), (2, 4))
+                        self.assertEqual(model.generate(
+                            encoder_context=(context, mask), num_beams=2, max_length=5,
+                        ), ["decoded", "decoded"])
+        backbone.assert_not_called()
 
 
 if __name__ == "__main__":

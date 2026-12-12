@@ -62,6 +62,8 @@ class AudioCaptionDataset(Dataset):
 
         self.dataset = dataset
         self.split = split
+        if split not in ("train", "val", "test"):
+            raise ValueError(f"Unknown dataset split: {split!r}")
         if dataset == "Clotho":
             audio_config = resolve_clotho_paths(audio_config)
         self.expect_sr = audio_config['sr']
@@ -122,12 +124,12 @@ class AudioCaptionDataset(Dataset):
                 tmp = []
                 for i in range(0, self.num_captions_per_audio):
                     tmp.append(self.cache['caption_{}'.format(i + 1)][j])
-                if self.split == 'train' or self.split == 'val':
+                if self.split == 'train':
                     self.captions += tmp
                 else:
                     self.captions.append(tmp)
             
-            if self.split == 'train' or self.split == 'val':
+            if self.split == 'train':
                 wav_tmp_paths = []
                 for j in range(len(self.wav_paths)):
                     for i in range(0, self.num_captions_per_audio):
