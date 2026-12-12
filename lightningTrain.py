@@ -15,6 +15,7 @@ from data_handling.data_paths import resolve_clotho_paths
 from models.encoder_specs import ENCODER_SPECS, encoder_spec, resolve_audio_args
 from models.new_bart_token_enc import BartCaptionModel
 from tools.experiments import Experiment, ExperimentCheckpoint, checkpoint_source, read_config
+from tools.training_config import resolve_fit_options, resolve_optimizer, validate_fit_config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -95,10 +96,17 @@ def parse_args():
     return args
 
 
-def resolve_config(args, config_path):
+def resolve_config(args, config_path, *, recorded=False):
     config = read_config(config_path)
+    if not isinstance(config, dict):
+        raise ValueError(f"Training configuration {config_path} must be a YAML mapping.")
+    for section in ("data_args", "audio_args", "audio_encoder_args", "token_encoder_args", "text_decoder_args"):
+        if not isinstance(config.get(section), dict):
+            raise ValueError(f"{section} must be a mapping in the training configuration.")
     config.pop("run", None)
     training = config.setdefault("training", {})
+    resolve_fit_options(training, recorded=recorded)
+    config["optim_args"] = resolve_optimizer(config.get("optim_args", {}), fitting=args.mode == "train")
     if args.exp_name:
         config["exp_name"] = args.exp_name
     if args.batch_size is not None:
@@ -136,9 +144,13 @@ def resolve_config(args, config_path):
     if args.offline_loading:
         encoder_args["offline_loading"] = args.offline_loading
     if not encoder_args.get("model_name"):
-        encoder_args["model_name"] = encoder_spec(encoder_args["model_arch"])["model_name"]
+        encoder_args["model_name"] = encoder_spec(encoder_args.get("model_arch"))["model_name"]
     encoder_args.setdefault("feature_mode", "online")
     encoder_args.setdefault("offline_loading", "mmap")
+    if encoder_args["feature_mode"] not in ("online", "offline"):
+        raise ValueError("audio_encoder_args.feature_mode must be 'online' or 'offline'.")
+    if encoder_args["offline_loading"] not in ("mmap", "preload"):
+        raise ValueError("audio_encoder_args.offline_loading must be 'mmap' or 'preload'.")
     config["audio_args"] = resolve_clotho_paths(resolve_audio_args(config), PROJECT_ROOT)
     if encoder_args.get("offline_cache_root"):
         root = Path(encoder_args["offline_cache_root"]).expanduser()
@@ -148,8 +160,7 @@ def resolve_config(args, config_path):
     if args.smoke:
         config["exp_name"] = f"{config['exp_name']}_smoke"
         # A one-epoch smoke run cannot contain a multi-epoch warmup.
-        config["optim_args"]["warmup_epochs"] = 0
-        config["optim_args"]["warmup_steps"] = 0
+        config["optim_args"]["scheduler"]["warmup"]["enabled"] = False
         training.update(
             epochs=1, limit_train_batches=20, limit_val_batches=2,
             smoke_test=True,
@@ -176,6 +187,7 @@ def resolve_config(args, config_path):
         "early_stopping_patience": 10, "smoke_test": False,
     }.items():
         training.setdefault(key, default)
+    validate_fit_config(config, fitting=args.mode == "train")
     return config
 
 
@@ -185,8 +197,47 @@ def verify_caption_metrics():
     verify_evaluation_environment()
 
 
-def trainer_options(training, run_dir):
-    return {
+def verify_resume_config(config, source):
+    """Do not accept changes that conflict with a saved optimizer or training loop."""
+    source_optimizer = resolve_optimizer(source["optim_args"])
+    source_training = source["training"]
+    resolve_fit_options(source_training, recorded=True)
+    source["data_args"].setdefault("val_batch_size", 64)
+
+    def require_match(section, value, original):
+        if value != original:
+            raise ValueError(f"Cannot change {section} when resuming full Lightning state. "
+                             "Use --init-weights to start a new experiment.")
+
+    def require_section_match(section, *, ignore=(), defaults=None):
+        def effective_options(settings):
+            values = {**(defaults or {}), **settings[section]}
+            return {key: value for key, value in values.items() if key not in ignore}
+
+        require_match(section, effective_options(config), effective_options(source))
+
+    require_match("optim_args", config["optim_args"], source_optimizer)
+    require_match("seed", config["seed"], source["seed"])
+    # Explicit resume configs need not duplicate the cache geometry recorded by the loader.
+    for key in ("offline_feature_dim", "offline_frequency_patches"):
+        if key in source["audio_encoder_args"]:
+            config["audio_encoder_args"].setdefault(key, source["audio_encoder_args"][key])
+    require_section_match("audio_args", ignore=("n_fft", "hop_length"), defaults={"mono": True})
+    # Cache location and loading strategy don't change the checked feature identity.
+    require_section_match("audio_encoder_args", ignore=("cache_dir", "offline_loading", "offline_cache_root"),
+                          defaults={"pretrained": True})
+    require_section_match("token_encoder_args")
+    require_section_match("text_decoder_args", ignore=("pad_token_id", "bos_token_id", "eos_token_id",
+                                                       "decoder_start_token_id"))
+    require_section_match("data_args", ignore=("num_workers", "dataset", "total_size"),
+                          defaults={"fn_train": True})
+    for key in ("precision", "limit_train_batches", "limit_val_batches", "limit_test_batches",
+                "early_stopping_patience", "accumulate_grad_batches", "gradient_clip_norm"):
+        require_match(f"training.{key}", config["training"][key], source_training.get(key))
+
+
+def trainer_options(training, run_dir, *, fitting=False):
+    options = {
         "accelerator": training["accelerator"],
         "devices": training["devices"],
         "precision": training["precision"],
@@ -198,6 +249,13 @@ def trainer_options(training, run_dir):
         "log_every_n_steps": 1,
         "logger": CSVLogger(run_dir, name="", version="csv"),
     }
+    if fitting:
+        options.update(
+            accumulate_grad_batches=training["accumulate_grad_batches"],
+            gradient_clip_val=training["gradient_clip_norm"],
+            gradient_clip_algorithm="norm",
+        )
+    return options
 
 
 def fit_experiment(model, data, train_loader, val_loader, experiment, run_dir,
@@ -214,7 +272,7 @@ def fit_experiment(model, data, train_loader, val_loader, experiment, run_dir,
         callbacks.append(EarlyStopping(
             monitor=monitor, patience=training["early_stopping_patience"], mode="max",
         ))
-    trainer = pl.Trainer(**trainer_options(training, run_dir),
+    trainer = pl.Trainer(**trainer_options(training, run_dir, fitting=True),
                          max_epochs=training["epochs"], callbacks=callbacks)
     trainer.fit(model, train_dataloaders=train_loader, val_dataloaders=val_loader,
                 ckpt_path=str(checkpoint) if checkpoint else None)
@@ -245,7 +303,8 @@ def main():
             root, checkpoint, mode=args.mode, explicit_config=args.config,
         )
     config_path = args.config or saved_config or PROJECT_ROOT / "settings" / "settings.yaml"
-    config = resolve_config(args, config_path)
+    recorded = saved_config is not None and Path(config_path).resolve() == saved_config.resolve() and not legacy
+    config = resolve_config(args, config_path, recorded=recorded)
     training = config["training"]
     devices = training["devices"]
     single_device = (str(devices) == "1" or (isinstance(devices, list) and len(devices) == 1)
@@ -260,6 +319,8 @@ def main():
         if args.mode == "train" and any(training[key] != source["training"][key]
                                         for key in ("skip_validation", "smoke_test")):
             raise ValueError("Cannot change the validation policy when resuming full Lightning state.")
+        if args.mode == "train":
+            verify_resume_config(config, source)
         if args.mode == "evaluate" and any(config[name] != source[name] for name in
                                            ("audio_args", "token_encoder_args", "text_decoder_args")):
             raise ValueError("Held-out evaluation requires the checkpoint's recorded audio, split and model settings.")
@@ -290,7 +351,6 @@ def main():
         if args.mode == "train":
             train_loader = data.train_dataloader()
             val_loader = None if training["skip_validation"] else data.val_dataloader()
-            config["optim_args"]["data_size"] = len(train_loader)
             if score_captions:
                 config["run"]["training_validation_dir"] = str(experiment.directory / "validation" / run_id)
         elif args.mode == "validate":

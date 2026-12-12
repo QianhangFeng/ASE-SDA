@@ -69,13 +69,13 @@ def main():
     main_logger = logger.bind(indent=1)
 
     # set up model
-    device, device_name = (config["device"],
+    device, device_name = (config.get("device", "cuda:0"),
                            torch.cuda.get_device_name(torch.cuda.current_device())) \
         if torch.cuda.is_available() else ("cpu", platform.processor())
     main_logger.info(f"Process on {device_name}, at {device}")
 
     # data loading
-    datamodule = AudioCaptionDataModule(config, config["data_args"]["dataset"])
+    datamodule = AudioCaptionDataModule(config, config["data_args"].get("dataset", "Clotho"))
     train_loader = datamodule.train_dataloader(is_distributed=False)
     val_loader = datamodule.val_dataloader()
     test_loader = datamodule.test_dataloader()

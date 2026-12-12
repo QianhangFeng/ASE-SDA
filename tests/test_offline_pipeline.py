@@ -14,7 +14,7 @@ try:
 except ModuleNotFoundError as exc:
     if exc.name not in {
         "torch", "torchaudio", "transformers", "pytorch_lightning", "soundfile",
-        "pandas", "warmup_scheduler", "ruamel", "tokenizers",
+        "pandas", "ruamel", "tokenizers",
     }:
         raise
     torch = None

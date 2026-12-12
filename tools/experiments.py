@@ -10,6 +10,8 @@ import torch
 from pytorch_lightning import Callback
 from ruamel.yaml import YAML
 
+from tools.training_config import optimizer_group_lrs
+
 
 CHECKPOINT_KEY = "ase_sda_experiment"
 
@@ -57,6 +59,18 @@ def _checked_uuid(value):
         raise ValueError(f"Invalid experiment or run ID in checkpoint: {value!r}") from exc
 
 
+def _fit_metadata(config):
+    options = config["optim_args"]
+    training = config["training"]
+    adamw = {key: value for key, value in options.items() if key != "scheduler"}
+    return {
+        "optimizer": {"type": "AdamW", **adamw, "group_base_lrs": optimizer_group_lrs(config)},
+        "scheduler": options["scheduler"],
+        "gradient_clip_norm": training["gradient_clip_norm"],
+        "accumulate_grad_batches": training["accumulate_grad_batches"],
+    }
+
+
 class ExperimentCheckpoint(Callback):
     def __init__(self, experiment_id, run_id):
         self.identity = {"experiment_id": experiment_id, "run_id": run_id}
@@ -95,6 +109,7 @@ class Experiment:
             "seed": config["seed"],
             "git_commit": _git_commit(project_root),
             "initialized_from_weights": init_weights,
+            **_fit_metadata(config),
         }
         write_config(self.directory / "config.yaml", config)
         write_json(self.directory / "metadata.json", metadata)
@@ -115,6 +130,7 @@ class Experiment:
             "source_checkpoint": str(checkpoint) if checkpoint else None,
             "cli_overrides": {key: str(value) if isinstance(value, Path) else value
                               for key, value in vars(cli).items() if value is not None},
+            **(_fit_metadata(config) if operation in {"train", "resume"} else {}),
             **extra,
         })
 

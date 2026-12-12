@@ -27,6 +27,7 @@ from data_handling.captionmodule import CachedCaptionDataset, Total_dataset
 from data_handling.text_transform import text_preprocess
 from models.encoder_specs import ENCODER_SPECS, resolve_audio_args
 from models.feature_cache import OfflineFeatureStore
+from tools.training_config import resolve_fit_options, resolve_optimizer
 
 
 class LegacyCaptionDataset(Dataset):
@@ -203,7 +204,7 @@ def peak_process_working_set_mib():
 
 
 def make_loader(args, config):
-    source = Total_dataset(config, config["data_args"]["fn_train"])
+    source = Total_dataset(config, config["data_args"].get("fn_train", True))
     identity = OfflineFeatureStore.identity_from_config(config)
     if args.mode == "legacy":
         store = OfflineFeatureStore(args.legacy_root)
@@ -236,6 +237,7 @@ def make_training_step(args, config):
     torch.manual_seed(args.seed)
     model = BartCaptionModel(config).to(args.device).train()
     optimizer = model.configure_optimizers()["optimizer"]
+    clip_norm = config["training"]["gradient_clip_norm"]
 
     def update(batch):
         audio, captions, names = batch
@@ -243,7 +245,8 @@ def make_training_step(args, config):
         optimizer.zero_grad(set_to_none=True)
         loss = model.training_step((audio, captions, names), 0)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), config["training"]["clip_grad"])
+        if clip_norm is not None:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
         optimizer.step()
         return loss.detach()
 
@@ -350,8 +353,12 @@ def main():
     config["audio_args"] = resolve_audio_args(config)
     if args.decoder_model:
         config["text_decoder_args"]["name"] = args.decoder_model
-    if args.phase == "train" and config["optim_args"].get("scheduler_interval", "epoch") != "epoch":
-        parser.error("the training probe measures iterations within one epoch and requires an epoch scheduler")
+    if args.phase == "train":
+        config["optim_args"] = resolve_optimizer(config["optim_args"])
+        resolve_fit_options(config["training"])
+        if (config["optim_args"]["scheduler"]["interval"] != "epoch"
+                or config["training"]["accumulate_grad_batches"] != 1):
+            parser.error("the training probe requires an epoch scheduler and no gradient accumulation")
 
     torch.set_num_threads(args.cpu_threads)
     if args.phase == "train" and torch.device(args.device).type == "cuda":

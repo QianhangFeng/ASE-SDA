@@ -87,7 +87,6 @@ constraints = [
     { name = "win32-setctime", specifier = "==1.2.1" },
     { name = "yarl", specifier = "==1.25.1" },
 ]
-build-constraints = [{ name = "setuptools", specifier = "==78.1.0" }]
 
 [[package]]
 name = "aiohappyeyeballs"
@@ -187,7 +186,6 @@ dependencies = [
     { name = "torchlibrosa" },
     { name = "torchvision" },
     { name = "transformers" },
-    { name = "warmup-scheduler" },
 ]
 
 [package.dev-dependencies]
@@ -233,7 +231,6 @@ requires-dist = [
     { name = "torchlibrosa", specifier = "==0.1.0" },
     { name = "torchvision", specifier = "==0.26.0+cu128", index = "https://download.pytorch.org/whl/cu128" },
     { name = "transformers", specifier = "==4.55.4" },
-    { name = "warmup-scheduler", specifier = "==0.3" },
 ]
 
 [package.metadata.requires-dev]
@@ -1430,12 +1427,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909
 wheels = [
     { url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3", size = 135717, upload-time = "2026-09-15T19:29:34.577Z" },
 ]
-
-[[package]]
-name = "warmup-scheduler"
-version = "0.3"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/00/39/f77fb5a7a572891c1f4df1d8e1373a1380cb6d861933886334553244d002/warmup_scheduler-0.3.tar.gz", hash = "sha256:63624cf5010772252c530ceb1a64e3fd60e3ee54264054da389f1b421089b714", size = 2136, upload-time = "2021-05-23T17:00:07.015Z" }
 
 [[package]]
 name = "win32-setctime"

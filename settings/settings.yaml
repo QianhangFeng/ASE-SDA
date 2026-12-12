@@ -1,17 +1,13 @@
 exp_name: 'val_1' # descriptive label; each new experiment gets a UUID
-device: "cuda:0" # watch -n 0.5 nvidia-smi
 seed: 42
 
 audio_args:
   sr: null # selected automatically: CLAP 48000 Hz; Dasheng/BEATs 16000 Hz
   max_duration_seconds: null # keep the full clip unless an explicit crop is requested
   random_crop: false # true requires online feature extraction
-  n_fft: 1024
-  hop_length: 320
   f_min: 50
   f_max: 14000
   n_mels: 64
-  mono: True
 
   # Relative Clotho paths are resolved from the ASE-SDA project root, not the shell cwd.
   # The local layout is data/clotho/{development,validation,evaluation}/ plus
@@ -40,21 +36,17 @@ audio_args:
   train_wavcaps_json_path_sb: "data/wavcaps/sb_final.json"
 
 data_args:
-  dataset: "Clotho"
-  fn_train: True
   mixup: true         # paper's asymmetric mixup on the semantic branch input (training only)
   use_spec: true      # paper's spectrogram noise, added before the final projection (training only)
   spec_layout: freq_as_tokens   # freq_as_tokens (original code) | time_as_tokens
   batch_size: 8
   val_batch_size: 8
   num_workers: 8
-  total_size: 7464
 
 
 audio_encoder_args:
   model_arch: "dasheng" # clap | dasheng | beats
   model_name: null # selected from model_arch, or set a trusted local/HF model
-  pretrained: true
   freeze: true # freezes pretrained backbone; any width adapter remains trainable
   checkpoint_path: null # null uses the managed official BEATs checkpoint
   checkpoint_sha256: null # set to verify an explicitly configured BEATs checkpoint
@@ -75,35 +67,31 @@ token_encoder_args:
   use_audio_tokens: true    # qformer only: decoder sees [queries ; audio tokens]; false = queries only
 
 text_decoder_args:
-  name: "facebook/bart-base" # facebook/bart-base, llama
+  name: "facebook/bart-base"
   revision: null # null pins the default facebook/bart-base revision
   pretrained: false # true
   hidden_size: 768
-  pad_token_id: 1
-  bos_token_id: 0
-  eos_token_id: 2
-  decoder_start_token_id: 2
 
 
 optim_args:
-  scheduler: "cosine" # cosine | step
-  scheduler_interval: "epoch" # epoch | step; Lightning steps after each interval
   lr: !!float 4e-6
   qformer_lr: !!float 1e-4   # Q-Former and its queries start from random weights
-  warmup_epochs: 2 # used when scheduler_interval is epoch
-  warmup_steps: 6400 # used when scheduler_interval is step
-  step_size: 10 # StepLR interval count, in epochs or optimizer steps
-  gamma: 0.1 # StepLR multiplier
-  min_lr: !!float 0.0 # CosineAnnealingLR floor for every parameter group
-  optimizer_name: "adamw"
-  betas: [0.9, 0.999]
+  betas: [0.9, 0.999] # AdamW Beta1, Beta2
   eps: !!float 1e-8
-  momentum: 0.9
   weight_decay: !!float 1e-6
+  scheduler:
+    type: cosine # constant | cosine | step
+    interval: epoch # epoch | step (optimizer updates)
+    warmup:
+      enabled: true
+      duration: 2 # in the selected interval's units
+      start_factor: 0.3333333333333333 # fraction of each group's own base LR
+    min_lr: 0.0 # cosine only; alternatively set min_lr_factor for a proportional floor
+    # step only: use step_size and gamma instead of min_lr
 
 
 training:
   epochs: 100
   early_stopping_patience: 10 # number of validation checks without SPIDEr improvement
-  clip_grad: 2
-  dropout: 0.2
+  accumulate_grad_batches: 1
+  gradient_clip_norm: 2.0 # global L2 norm; null disables clipping

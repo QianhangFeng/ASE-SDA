@@ -30,7 +30,7 @@ def tiny_bart_config():
     )
 
 
-def make_model(**token_overrides):
+def make_model(*, freeze_audio=False, **token_overrides):
     token_args = {
         "type": "qformer", "hidden_size": HIDDEN,
         "num_query_tokens": NUM_QUERIES, "qformer_layers": 1,
@@ -38,18 +38,24 @@ def make_model(**token_overrides):
     token_args.update(token_overrides)
     config = {
         "audio_args": {"sr": 16000},
-        "audio_encoder_args": {"model_arch": "dasheng", "freeze": False},
+        "audio_encoder_args": {"model_arch": "dasheng", "freeze": freeze_audio},
         "token_encoder_args": token_args,
         "text_decoder_args": {"name": "offline-tiny-bart", "hidden_size": HIDDEN, "pretrained": False},
         "data_args": {"mixup": True},
-        "optim_args": {"lr": 4e-6, "qformer_lr": 1e-4},
+        "optim_args": {
+            "lr": 4e-6, "qformer_lr": 1e-4,
+            "betas": [0.8, 0.95], "eps": 2e-8, "weight_decay": 0.02,
+            "scheduler": {"type": "constant", "interval": "epoch"},
+        },
+        "training": {"epochs": 2},
     }
     backend = TinyBackend()
     real_audio_encoder = AudioEncoderModel
     with (
         patch.object(caption_module, "AudioEncoderModel",
                      side_effect=lambda encoder_config: real_audio_encoder(encoder_config, backend=backend)),
-        patch.object(caption_module.BartConfig, "from_pretrained", side_effect=lambda _: tiny_bart_config()),
+        patch.object(caption_module.BartConfig, "from_pretrained",
+                     side_effect=lambda *args, **kwargs: tiny_bart_config()),
         patch.object(caption_module.BartCaptionModel, "config_Small", side_effect=lambda _: tiny_bart_config()),
         patch.object(caption_module.AACTokenizer, "from_file", return_value=TinyTokenizer()),
     ):
@@ -154,14 +160,39 @@ class QFormerCaptionFlowTests(unittest.TestCase):
         # queries are not affected by spec noise; the audio-token part is
         self.assertFalse(torch.allclose(plain[:, NUM_QUERIES:], noisy[:, NUM_QUERIES:]))
 
-    def test_qformer_learning_rate_group(self):
-        model = make_model()
-        groups = model.parameter_groups()
-        self.assertEqual([g["lr"] for g in groups], [1e-4, 4e-6])
-        qformer_ids = {id(p) for p in model.qformer.parameters()}
+    def assert_group_coverage(self, model, groups):
+        grouped = [id(parameter) for group in groups for parameter in group["params"]]
+        trainable = {id(parameter) for parameter in model.parameters() if parameter.requires_grad}
+        self.assertCountEqual(grouped, trainable)
+
+    def test_adamw_qformer_groups_cover_trainable_parameters_once(self):
+        model = make_model(freeze_audio=True)
+        model.qformer.bert.embeddings.LayerNorm.weight.requires_grad_(False)
+        optimizer = model.configure_optimizers()["optimizer"]
+        self.assertIsInstance(optimizer, torch.optim.AdamW)
+        groups = optimizer.param_groups
+        self.assertEqual([(g["name"], g["lr"]) for g in groups],
+                         [("qformer", 1e-4), ("downstream", 4e-6)])
+        for group in groups:
+            self.assertEqual(tuple(group["betas"]), (0.8, 0.95))
+            self.assertEqual(group["eps"], 2e-8)
+            self.assertEqual(group["weight_decay"], 0.02)
+
+        qformer_ids = {id(p) for p in model.qformer.parameters() if p.requires_grad}
         self.assertEqual({id(p) for p in groups[0]["params"]}, qformer_ids)
         self.assertIn(id(model.qformer.query_tokens), qformer_ids)
-        self.assertTrue(qformer_ids.isdisjoint(id(p) for p in groups[1]["params"]))
+        downstream_ids = {id(p) for p in groups[1]["params"]}
+        self.assertNotIn(id(model.encoder.backend.scale), downstream_ids)
+        self.assertIn(id(model.encoder.projection.weight), downstream_ids)
+        self.assertIn(id(model.token_proj.layers[1].weight), downstream_ids)
+        self.assert_group_coverage(model, groups)
+
+    def test_bart_uses_one_group_including_an_unfrozen_backbone(self):
+        model = make_model(type="bart")
+        groups = model.configure_optimizers()["optimizer"].param_groups
+        self.assertEqual([(g["name"], g["lr"]) for g in groups], [("downstream", 4e-6)])
+        self.assertIn(id(model.encoder.backend.scale), {id(p) for p in groups[0]["params"]})
+        self.assert_group_coverage(model, groups)
 
     def test_queries_only(self):
         model = make_model(use_audio_tokens=False).eval()

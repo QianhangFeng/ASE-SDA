@@ -40,7 +40,7 @@ class Data_iter(pl.LightningDataModule):
             self.config, with_specs=(not self.offline and config["data_args"].get("use_spec", False))
         )
 
-        self.fn_train=config['data_args']['fn_train']
+        self.fn_train = config["data_args"].get("fn_train", True)
 
         self.batch_size = config["data_args"]["batch_size"]
         self.num_workers = config["data_args"]["num_workers"]

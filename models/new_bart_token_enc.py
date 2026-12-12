@@ -11,8 +11,8 @@ import pytorch_lightning as pl
 from transformers import BartForConditionalGeneration, BartConfig, BartTokenizer
 from transformers.modeling_outputs import BaseModelOutput
 
-from tools.optim_utils import get_optimizer
 from tools.schedulers import build_scheduler
+from tools.training_config import optimizer_group_lrs, resolve_optimizer
 
 from models.audio_encoder_config import AudioEncoderConfig
 from models.audio_encoder import AudioEncoderModel
@@ -410,49 +410,57 @@ class BartCaptionModel(pl.LightningModule):
                 )
 
     def parameter_groups(self):
-        """Give the Q-Former its own learning rate.
-
-        The Q-Former and its queries start from random weights, and the config lr (4e-6)
-        is way too small for that, so they get optim_args.qformer_lr (1e-4 by default).
-        Everything else keeps optim_args.lr. The print is there so we can check in the
-        log that the split actually happened.
-        """
-        base_lr = self.config['optim_args']['lr']
-        trainable = [(n, p) for n, p in self.named_parameters() if p.requires_grad]
-        if self.token_encoder_type != 'qformer':
-            return [{"params": [p for _, p in trainable], "lr": base_lr,
-                     "name": "downstream"}]
-        qformer_lr = self.config['optim_args'].get('qformer_lr', base_lr)
-        qformer = [p for n, p in trainable if n.startswith('qformer.')]
-        rest = [p for n, p in trainable if not n.startswith('qformer.')]
-        print(f"Optimizer groups: qformer {sum(p.numel() for p in qformer):,} params at lr {qformer_lr}; "
-              f"rest {sum(p.numel() for p in rest):,} params at lr {base_lr}")
-        return [{"params": qformer, "lr": qformer_lr, "name": "qformer"},
-                {"params": rest, "lr": base_lr, "name": "downstream"}]
+        """Give trainable Q-Former parameters (including learned queries) their own LR."""
+        groups = {name: {"name": name, "params": [], "lr": lr}
+                  for name, lr in optimizer_group_lrs(self.config).items()}
+        for name, parameter in self.named_parameters():
+            if parameter.requires_grad:
+                group = "qformer" if name.startswith("qformer.") and "qformer" in groups else "downstream"
+                groups[group]["params"].append(parameter)
+        active_groups = [group for group in groups.values() if group["params"]]
+        if not active_groups:
+            raise ValueError("AdamW requires at least one trainable parameter.")
+        for group in active_groups:
+            count = sum(parameter.numel() for parameter in group["params"])
+            print(f"Optimizer group {group['name']}: {count:,} parameters at base LR {group['lr']}")
+        return active_groups
 
     def configure_optimizers(self):
-        optimizer = get_optimizer(self.parameter_groups(),
-                            lr=self.config['optim_args']['lr'],
-                            betas=self.config['optim_args']['betas'],
-                            eps=self.config['optim_args']['eps'],
-                            momentum=self.config['optim_args']['momentum'],
-                            weight_decay=self.config['optim_args']['weight_decay'],
-                            optimizer_name=self.config['optim_args']['optimizer_name'])
-
-        options = self.config['optim_args']
-        interval = options.get('scheduler_interval', 'epoch')
+        options = resolve_optimizer(self.config["optim_args"])
+        optimizer = torch.optim.AdamW(
+            self.parameter_groups(), lr=options["lr"], betas=tuple(options["betas"]),
+            eps=options["eps"], weight_decay=options["weight_decay"],
+        )
+        schedule = options["scheduler"]
+        interval = schedule["interval"]
+        self._schedule_per_update = interval == "step"
+        self._optimizer_updated = False
         if interval == 'step':
             # The trainer estimate includes batch limits and gradient accumulation.
             total_iterations = self.trainer.estimated_stepping_batches
+            optimizer.register_step_post_hook(self._mark_optimizer_update)
         else:
             total_iterations = self.config['training']['epochs']
         scheduler = build_scheduler(
-            optimizer, options, interval=interval, total_iterations=total_iterations
+            optimizer, schedule, interval=interval, total_iterations=total_iterations
         )
         return {
             "optimizer": optimizer,
             "lr_scheduler": {"scheduler": scheduler, "interval": interval, "frequency": 1},
         }
+
+    def _mark_optimizer_update(self, optimizer, args, kwargs):
+        # GradScaler skips AdamW.step entirely on nonfinite gradients. A step with
+        # no gradients also leaves the parameters unchanged.
+        self._optimizer_updated = any(
+            parameter.grad is not None
+            for group in optimizer.param_groups for parameter in group["params"]
+        )
+
+    def lr_scheduler_step(self, scheduler, metric):
+        if not self._schedule_per_update or self._optimizer_updated:
+            scheduler.step()
+        self._optimizer_updated = False
 
     def generate(self,
                  audio_batch=None,
