@@ -13,9 +13,6 @@ warmup-scheduler>=0.3
 gensim>=4.3
 loguru>=0.7
 einops  # needed by the Dasheng model code downloaded from Hugging Face
-# imported at the top of coco_caption/pycocotools/coco.py (not used for caption scoring, but needed to import)
-scikit-image
-matplotlib
-
-# SPIDEr validation still needs the external coco_caption package used by
-# eval_metrics.py; see SETUP.md.
+filelock>=3
+pycocoevalcap==1.2
+# Full caption scoring also needs the pinned Java resources from SETUP.md.

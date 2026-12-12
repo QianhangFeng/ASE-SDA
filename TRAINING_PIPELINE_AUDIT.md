@@ -1,5 +1,9 @@
 # Training pipeline audit and refactor
 
+This is a historical audit. For current experiment paths, consolidated offline
+features, and caption evaluation setup, see [README.md](./README.md) and
+[ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md).
+
 This report records the source-level audit and the tests run in the local
 Windows/Python 3.12 environment. It does not infer behavior from the README.
 

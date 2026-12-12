@@ -67,7 +67,7 @@ class FeatureCache:
 
 
 class OfflineFeatureStore:
-    """Versioned, unprojected per-audio features for backbone-free training.
+    """Versioned per-audio staging records used for extraction and migration.
 
     Paths are indexed by the resolved source path, not a caption or waveform hash.
     This lets an offline dataset find a record without decoding or preprocessing
@@ -81,7 +81,7 @@ class OfflineFeatureStore:
         self.root = Path(root).expanduser()
 
     @staticmethod
-    def identity_from_config(config):
+    def identity_from_config(config, *, legacy_checkpoint_stats=False):
         """Compute the lightweight extraction contract without loading a backbone."""
         args = config["audio_encoder_args"]
         audio = resolve_audio_args(config)
@@ -102,6 +102,14 @@ class OfflineFeatureStore:
             "mono": audio.get("mono", True),
             "frontend_contract": "audio-preprocessing-v1",
         }
+        if legacy_checkpoint_stats:
+            # Old extraction records hashed these values. Only migration uses
+            # them; ordinary offline training never probes the checkpoint.
+            checkpoint_stat = checkpoint.stat() if checkpoint and checkpoint.is_file() else None
+            settings["checkpoint_size"] = checkpoint_stat.st_size if checkpoint_stat else None
+            settings["checkpoint_mtime_ns"] = (
+                checkpoint_stat.st_mtime_ns if checkpoint_stat else None
+            )
         return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
     @staticmethod
@@ -121,7 +129,7 @@ class OfflineFeatureStore:
         key = hashlib.sha256(os.path.normcase(str(source)).encode()).hexdigest()
         return self.root / encoder / split / key[:2] / f"{key}.pt"
 
-    def load(self, encoder, split, audio_path, identity, expected_dim=None):
+    def load(self, encoder, split, audio_path, identity, expected_dim=None, *, legacy_identity=None):
         """Return a validated record without accessing its source audio."""
         path = self.path_for(encoder, split, audio_path)
         if not path.is_file():
@@ -139,7 +147,8 @@ class OfflineFeatureStore:
             record.get("source_path") != str(Path(audio_path).expanduser().resolve()),
             not isinstance(record.get("source_size"), int),
             not isinstance(record.get("source_mtime_ns"), int),
-            record.get("identity") != identity,
+            record.get("identity") not in ((identity,) if legacy_identity is None
+                                           else (identity, legacy_identity)),
         )):
             return None
         features = record.get("features")
@@ -159,8 +168,10 @@ class OfflineFeatureStore:
             return None
         return record
 
-    def require(self, encoder, split, audio_path, identity, expected_dim=None):
-        record = self.load(encoder, split, audio_path, identity, expected_dim)
+    def require(self, encoder, split, audio_path, identity, expected_dim=None, *, legacy_identity=None):
+        record = self.load(
+            encoder, split, audio_path, identity, expected_dim, legacy_identity=legacy_identity,
+        )
         if record is None:
             path = self.path_for(encoder, split, audio_path)
             raise FileNotFoundError(

@@ -1,4 +1,4 @@
-exp_name: 'val_1' # baseline
+exp_name: 'val_1' # descriptive label; each new experiment gets a UUID
 device: "cuda:0" # watch -n 0.5 nvidia-smi
 seed: 42
 
@@ -62,7 +62,8 @@ audio_encoder_args:
   beats_window_seconds: null # optional BEATs memory limit; null uses the full clip
   cache_dir: null # persistent raw-backbone-feature cache when freeze is true
   feature_mode: online # online | offline; offline never loads an audio backbone
-  offline_cache_root: null # required in offline mode; contains encoder/split files
+  offline_cache_root: outputs/audio_features # contains <encoder>/<split>.pt
+  offline_loading: mmap # mmap | preload (CPU memory)
 
 token_encoder_args:
   type: qformer             # qformer | bart (bart = paper-style self-attention semantic encoder)
@@ -101,5 +102,6 @@ optim_args:
 
 training:
   epochs: 100
+  early_stopping_patience: 10 # number of validation checks without SPIDEr improvement
   clip_grad: 2
   dropout: 0.2

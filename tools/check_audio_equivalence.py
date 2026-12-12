@@ -14,6 +14,7 @@ import torch
 from data_handling.audio_preprocessing import AudioCollator, OfflineAudioCollator
 from models.audio_encoder import AudioEncoderModel, CachedAudioEncoderModel
 from models.audio_encoder_config import AudioEncoderConfig
+from models.consolidated_features import ConsolidatedFeatureStore
 from models.encoder_specs import ENCODER_SPECS
 from models.feature_cache import OfflineFeatureStore
 
@@ -67,14 +68,8 @@ def main():
             path.write_bytes(b"source removed before offline load")
             store.save(args.encoder, "development", path, features, details, identity)
             path.unlink()
-        records = [
-            store.require(args.encoder, "development", path, identity)
-            for path in paths
-        ]
-        offline_batch, _, _ = OfflineAudioCollator(config)([
-            (record, "caption", path.name, 0)
-            for record, path in zip(records, paths)
-        ])
+        consolidated = ConsolidatedFeatureStore(store.root)
+        consolidated.consolidate(args.encoder, "development", paths, identity, store, verify_samples=2)
         frequency_patches = (
             metadata[0]["windows"][0]["frequency_patches"]
             if args.encoder == "clap" else 1
@@ -83,14 +78,18 @@ def main():
             raw[0].shape[1], 768, frequency_patches=frequency_patches,
         ).to(args.device).eval()
         offline.projection.load_state_dict(online.projection.state_dict())
-        offline_batch = {
-            name: value.to(args.device) if isinstance(value, torch.Tensor) else value
-            for name, value in offline_batch.items()
-        }
-        with torch.inference_mode():
-            offline_features, offline_mask = offline(offline_batch)
-        torch.testing.assert_close(online_mask, offline_mask, rtol=0, atol=0)
-        torch.testing.assert_close(online_features, offline_features, rtol=0, atol=0)
+        for loading in ("mmap", "preload"):
+            packed = consolidated.open(args.encoder, "development", identity, loading)
+            offline_batch, _, _ = OfflineAudioCollator(config)([
+                (packed[packed.index_for(path)], "caption", path.name, 0)
+                for path in paths
+            ])
+            del packed  # close the Windows mapping before removing the archive
+            offline_batch = {name: value.to(args.device) for name, value in offline_batch.items()}
+            with torch.inference_mode():
+                offline_features, offline_mask = offline(offline_batch)
+            torch.testing.assert_close(online_mask, offline_mask, rtol=0, atol=0)
+            torch.testing.assert_close(online_features, offline_features, rtol=0, atol=0)
 
     print(
         f"{args.encoder}: inputs={{{', '.join(f'{name}: {tuple(value.shape)}' for name, value in audio_batch['inputs'].items())}}}, "
@@ -99,7 +98,7 @@ def main():
         f"valid_tokens={online_mask.sum(1).tolist()}, "
         f"frequency_patches={metadata[0]['windows'][0]['frequency_patches']}, "
         f"patch_size={metadata[0]['windows'][0]['patch_size']}, "
-        f"mask_dtype={online_mask.dtype}, max_abs_diff=0, source_removed=True"
+        f"mask_dtype={online_mask.dtype}, mmap/preload max_abs_diff=0, source_removed=True"
     )
 
 

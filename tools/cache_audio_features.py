@@ -1,10 +1,10 @@
-"""Extract reusable, unprojected CLAP/Dasheng/BEATs features for every Clotho split.
+"""Extract or migrate one consolidated feature archive per encoder/Clotho split.
 
 Run with ``python -m tools.cache_audio_features --cache-dir /path/to/cache``.
 By default this visits all three encoders and development, validation, evaluation.
 Use --encoder and --split to select individual jobs; --limit is useful for a
-small preflight before a full run. Completed, valid records are skipped before
-audio decoding, so interrupted runs can be restarted safely.
+small preflight before a full run. Completed staging records are skipped before
+audio decoding. --migrate-only consolidates existing records without an encoder.
 """
 
 import argparse
@@ -23,6 +23,7 @@ from data_handling.caption_dataset import AudioCaptionDataset, resample
 from data_handling.data_paths import resolve_clotho_paths
 from models.audio_encoder import AudioEncoderModel
 from models.audio_encoder_config import AudioEncoderConfig
+from models.consolidated_features import ConsolidatedFeatureStore
 from models.encoder_specs import ENCODER_SPECS, encoder_spec, resolve_audio_args
 from models.feature_cache import FeatureCache, OfflineFeatureStore
 
@@ -158,7 +159,15 @@ def _save_record(store, encoder_name, split, path, features, metadata, identity,
     return output_path
 
 
-def run_job(config, encoder_name, split, args, store, runtimes):
+def _publish(consolidated, store, encoder, split, paths, identity, args, legacy_identity=None):
+    target = consolidated.consolidate(
+        encoder, split, paths, identity, store, legacy_identity=legacy_identity,
+        verify_samples=args.verify_samples,
+    )
+    print(f"[{encoder}/{split}] {len(paths)} audio records consolidated to {target}", flush=True)
+
+
+def run_job(config, encoder_name, split, args, store, consolidated, runtimes):
     started = time.perf_counter()
     config = copy.deepcopy(config)
     encoder_args = config["audio_encoder_args"]
@@ -175,14 +184,26 @@ def run_job(config, encoder_name, split, args, store, runtimes):
     config["audio_args"] = resolve_audio_args(config)
     identity = store.identity_from_config(config)
     paths = _paths_for_split(config, split)
-    if args.limit is not None:
+    if args.limit is not None and args.limit < len(paths):
         paths = paths[:args.limit]
+        target = consolidated.path_for(encoder_name, split)
+        if target.exists():
+            with torch.inference_mode():
+                existing = consolidated.open(encoder_name, split, identity)
+                if len(existing) != len(paths) or any(existing.index_for(path) is None for path in paths):
+                    raise ValueError(f"--limit would replace {target} with a partial split; use another --cache-dir.")
+                del existing  # release the Windows mapping before publication
+
+    if args.migrate_only:
+        legacy_identity = store.identity_from_config(config, legacy_checkpoint_stats=True)
+        _publish(consolidated, store, encoder_name, split, paths, identity, args, legacy_identity)
+        return 0
 
     counts, dimensions, sizes = [], [], []
     pending = []
     for path in paths:
         record = None if args.overwrite else store.load(encoder_name, split, path, identity)
-        if record is None:
+        if record is None or record["features"].dtype != DTYPES[args.storage_dtype]:
             pending.append(path)
         else:
             features = record["features"]
@@ -198,6 +219,7 @@ def run_job(config, encoder_name, split, args, store, runtimes):
     if not pending:
         _summarize(encoder_name, split, counts, dimensions, sizes, skipped, 0, 0,
                    time.perf_counter() - started)
+        _publish(consolidated, store, encoder_name, split, paths, identity, args)
         return 0
 
     if encoder_name not in runtimes:
@@ -296,6 +318,8 @@ def run_job(config, encoder_name, split, args, store, runtimes):
                 )
     _summarize(encoder_name, split, counts, dimensions, sizes, skipped, written, failed,
                time.perf_counter() - started)
+    if not failed:
+        _publish(consolidated, store, encoder_name, split, paths, identity, args)
     return failed
 
 
@@ -303,6 +327,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="settings/settings.yaml")
     parser.add_argument("--cache-dir", required=True)
+    parser.add_argument("--migrate-only", action="store_true",
+                        help="Consolidate existing per-audio files without running a backbone")
+    parser.add_argument("--legacy-cache-dir",
+                        help="Existing per-audio cache root for migration (defaults to --cache-dir)")
     parser.add_argument("--dataset", choices=("clotho",), default="clotho")
     parser.add_argument("--encoder", action="append", choices=tuple(ENCODER_SPECS),
                         help="May be repeated; default is all three encoders")
@@ -317,7 +345,7 @@ def parse_args():
     parser.add_argument("--limit", type=int, help="At most N unique audio files per split")
     parser.add_argument("--progress-every", type=int, default=32)
     parser.add_argument("--verify-samples", type=int, default=2,
-                        help="Reread and compare this many newly cached files per job")
+                        help="Compare this many newly extracted and consolidated records per job")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
     if args.batch_size <= 0 or args.num_workers < 0 or args.progress_every <= 0:
@@ -328,6 +356,8 @@ def parse_args():
         parser.error("--verify-samples must be nonnegative")
     if args.model_name and len(set(args.encoder or ENCODER_SPECS)) != 1:
         parser.error("--model-name requires exactly one --encoder")
+    if args.legacy_cache_dir and not args.migrate_only:
+        parser.error("--legacy-cache-dir requires --migrate-only")
     return args
 
 
@@ -337,18 +367,19 @@ def main():
         config = YAML(typ="safe", pure=True).load(stream)
     encoders = tuple(dict.fromkeys(args.encoder or ENCODER_SPECS))
     splits = tuple(dict.fromkeys(args.split or SPLITS))
-    if config["audio_args"].get("random_crop", False):
+    if not args.migrate_only and config["audio_args"].get("random_crop", False):
         raise ValueError("Set audio_args.random_crop: false for reusable offline features.")
     if "beats" in encoders and not (
         args.beats_checkpoint or config["audio_encoder_args"].get("checkpoint_path")
     ):
         raise ValueError("BEATs needs --beats-checkpoint or audio_encoder_args.checkpoint_path.")
-    store = OfflineFeatureStore(args.cache_dir)
+    store = OfflineFeatureStore(args.legacy_cache_dir or args.cache_dir)
+    consolidated = ConsolidatedFeatureStore(args.cache_dir)
     runtimes = {}
     errors = 0
     for encoder_name in encoders:
         for split in splits:
-            errors += run_job(config, encoder_name, split, args, store, runtimes)
+            errors += run_job(config, encoder_name, split, args, store, consolidated, runtimes)
     if errors:
         raise SystemExit(f"Feature extraction finished with {errors} failed audio files.")
 

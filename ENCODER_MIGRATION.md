@@ -3,7 +3,7 @@
 CLAP, Dasheng, and BEATs expose variable-length, unprojected token sequences. Both feature modes feed the same trainable width projection, semantic network (Q-Former or BART token encoder), and BART decoder:
 
 - **Online** (`audio_encoder_args.feature_mode: online`, the default): the dataset loads audio, the DataLoader preprocesses it, and the backbone runs during each batch. The older optional `audio_encoder_args.cache_dir` is a lazy cache for a *loaded, frozen* backbone; it does not eliminate backbone construction or preprocessing.
-- **Offline** (`feature_mode: offline`): a separate extraction job saves one `[num_tokens, embedding_dim]` tensor per audio and encoder, *before* the trainable projection. The dataset reads these tensors directly, pads them dynamically, and supplies a Boolean token mask. No WAV, pretrained audio backbone, model-specific feature extractor, or spectrogram is accessed during training, validation, or evaluation. The projection and all downstream modules remain trainable. Offline mode ignores `random_crop`, `mixup`, and `use_spec`; ordinary model dropout is unchanged.
+- **Offline** (`feature_mode: offline`): a separate extraction job writes one contiguous `[total_tokens, embedding_dim]` tensor per encoder and split, *before* the trainable projection. The dataset slices each clip by offset, pads it dynamically, and supplies a Boolean token mask. No WAV, pretrained audio backbone, model-specific feature extractor, or spectrogram is accessed during offline training, validation, or evaluation. The projection and all downstream modules remain trainable. Offline mode ignores `random_crop`, `mixup`, and `use_spec`; ordinary model dropout is unchanged.
 
 | Encoder | Sample rate | Window and valid-token policy | Saved feature layout |
 | --- | ---: | --- | --- |
@@ -35,8 +35,9 @@ receive `1=valid`. Query tokens have an all-valid mask. No mask reversal or
 batch-broadcasting error was found in the audited path.
 
 `python -m tools.check_audio_equivalence --encoder <clap|dasheng|beats>` uses actual pretrained encoders,
-fixed preprocessing, and FP32 cache storage. It compares online and offline
-projected features and Boolean masks after deleting the source WAV. The local
+fixed preprocessing, and FP32 cache storage. It compares online and consolidated
+projected features and Boolean masks in mmap and preload modes after deleting
+the source WAV. The local
 checks found maximum absolute feature difference `0` for Dasheng (valid token
 counts 25/12), CLAP (3/2 downstream time tokens; 24/16 raw patch tokens), and
 BEATs (48/24 patch tokens). CLAP and Dasheng can still mix zero-padded context
@@ -55,12 +56,12 @@ python -m tools.check_audio_encoders --encoder dasheng
 PYTHONPATH=/path/to/unilm/beats:$PYTHONPATH python -m tools.check_audio_encoders --encoder beats --beats-checkpoint /path/to/BEATs_iter3.pt
 ```
 
-Next, extract a few **real** files from each split and inspect the reported token counts, dimensions, errors, and records. `--verify-samples` rereads newly saved tensors and checks exact equality at the chosen storage dtype:
+Next, extract a few **real** files from each split and inspect the reported token counts, dimensions, errors, and records. `--verify-samples` checks exact equality at the chosen storage dtype after extraction and before publishing the consolidated archive:
 
 ```bash
-python -m tools.cache_audio_features --encoder clap --split development --split validation --split evaluation --limit 2 --verify-samples 2 --cache-dir outputs/audio_features
-python -m tools.cache_audio_features --encoder dasheng --split development --split validation --split evaluation --limit 2 --verify-samples 2 --cache-dir outputs/audio_features
-PYTHONPATH=/path/to/unilm/beats:$PYTHONPATH python -m tools.cache_audio_features --encoder beats --split development --split validation --split evaluation --limit 2 --verify-samples 2 --beats-checkpoint /path/to/BEATs_iter3.pt --cache-dir outputs/audio_features
+python -m tools.cache_audio_features --encoder clap --split development --split validation --split evaluation --limit 2 --verify-samples 2 --cache-dir outputs/feature-preflight
+python -m tools.cache_audio_features --encoder dasheng --split development --split validation --split evaluation --limit 2 --verify-samples 2 --cache-dir outputs/feature-preflight
+PYTHONPATH=/path/to/unilm/beats:$PYTHONPATH python -m tools.cache_audio_features --encoder beats --split development --split validation --split evaluation --limit 2 --verify-samples 2 --beats-checkpoint /path/to/BEATs_iter3.pt --cache-dir outputs/feature-preflight
 ```
 
 These are checkpoint-specific preflights; fake-backbone unit tests alone cannot establish real pretrained output geometry. A loaded FP32 record should match `AudioEncoderModel.extract_raw` for the same audio, preprocessing, and weights. The built-in `--verify-samples` checks this extraction-to-cache-read round trip. FP16/BF16 storage introduces expected quantization differences.
@@ -73,13 +74,54 @@ The command below visits all three encoders and all three Clotho splits by defau
 PYTHONPATH=/path/to/unilm/beats:$PYTHONPATH python -m tools.cache_audio_features --cache-dir outputs/audio_features --beats-checkpoint /path/to/BEATs_iter3.pt --device cuda --batch-size 8 --num-workers 4 --storage-dtype fp32
 ```
 
-The layout is `<cache-dir>/<encoder>/<development|validation|evaluation>/<hash-prefix>/<audio-path-hash>.pt`. Each audio path is visited once per split despite Clotho's five captions per clip. On restart, valid records are skipped **before audio decoding**. Temporary files and atomic replacement protect completed records. Progress, elapsed time, errors, token-count min/median/p95/max, embedding dimensions, and file-size statistics are printed for each job; a nonzero exit signals failed files. `fp32` is the default storage precision; `fp16` and `bf16` are available. `--overwrite` recomputes matching files.
+Training reads only `<cache-dir>/<encoder>/<development|validation|evaluation>.pt`.
+Each archive includes a contiguous token tensor, Boolean validity mask,
+`int64` offsets of length `num_audio + 1`, ordered audio IDs, and extraction
+metadata (including original window geometry). A clip's five captions share
+one record. `fp32` is the default storage precision; `fp16` and `bf16` are
+available. Feature dtype must be consistent within a split.
 
-Records identify the source by resolved path, and record its size and modification time at extraction for provenance. Offline loading checks the path and extraction configuration identity without probing the source or loading the backbone. It therefore cannot detect a source WAV or BEATs checkpoint changed after extraction; treat the cache as immutable, use `--overwrite` after changing inputs or weights, and prefer immutable Hugging Face revisions. BEATs caches written by older versions using checkpoint size/mtime in the identity require re-extraction under the current stable identity.
+Extraction stages a record for each source in the original hashed directory
+layout (`<encoder>/<split>/<hash-prefix>/<path-hash>.pt`). A restart skips
+matching, valid stages **before decoding**; `--overwrite` re-extracts.
+Consolidation streams the records through a temporary on-disk tensor, checks
+all records, verifies the archive, then atomically replaces the final `.pt`
+file. Allow extra disk space for the staging tensor and temporary archive
+(roughly twice the split's raw feature size while publishing). Keep the
+per-audio stages if you intend to resume or rebuild later; they are not
+training data.
+
+Migrate existing per-audio files without a backbone or source WAV decode:
+
+```bash
+python -m tools.cache_audio_features --cache-dir outputs/audio_features --migrate-only --encoder dasheng
+```
+
+Use `--legacy-cache-dir` when the source cache and destination differ. Pass the
+same extraction settings, including `--model-name` or `--beats-checkpoint`
+if used. A partial `--limit` run is for smoke testing in a separate cache root;
+normal offline loaders require a record for every requested clip.
+
+Lookup uses the configured path without probing the source; the original
+resolved path, size, and modification time are preserved as provenance.
+Offline loading checks the same extraction configuration identity without
+loading the backbone. It cannot detect WAV or BEATs checkpoint changes after
+extraction; use `--overwrite` after changing inputs or weights, and prefer
+immutable Hugging Face revisions. Migration additionally recognizes the older
+identity that included checkpoint size and modification time, but only if the
+original settings and (for BEATs) the original checkpoint statistics match.
 
 ## Train and validate from cached features
 
 Set `audio_encoder_args.feature_mode: offline` and `audio_encoder_args.offline_cache_root` in [settings.yaml](./settings/settings.yaml), or use CLI overrides. Encoder, model ID/revision, BEATs checkpoint identity, sample rate, window policy, and duration cap must match extraction. Missing or incompatible files fail loudly instead of silently encoding online. Training reads **development** cache only; validation/selection reads **validation** cache only; final evaluation reads **evaluation** cache only after validation has selected the best checkpoint. Cache all three splits for a full experiment.
+
+Select `audio_encoder_args.offline_loading: mmap` (default), or pass
+`--offline-loading preload` for eager CPU storage. Spawned mmap workers open
+their own mappings once, with disk pages cached by the OS. Preload shares the
+feature/mask storage with workers without duplicating it per worker. Ensure
+enough RAM, and shared-memory capacity on Linux; if allocation fails, choose
+mmap or preload with `--num-workers 0`. If native mapping is unavailable, use
+`--offline-loading preload --num-workers 0` to force direct CPU loading.
 
 ```bash
 python lightningTrain.py --mode train --encoder clap --feature-mode offline --offline-cache-root outputs/audio_features --smoke

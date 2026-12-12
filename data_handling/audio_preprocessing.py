@@ -226,16 +226,21 @@ class OfflineAudioCollator:
     def __call__(self, batch):
         if not batch:
             return None, None, None
-        features, captions, names = [], [], []
+        features, masks, captions, names = [], [], [], []
         for record, caption, name, _ in batch:
             feature = record["features"]
             if feature.ndim != 2 or feature.shape[0] == 0:
                 raise ValueError(f"Cached audio feature is empty or not 2D: {name}")
+            mask = record.get("attention_mask")
+            if mask is None:
+                mask = torch.ones(feature.shape[0], dtype=torch.bool)
+            if mask.shape != feature.shape[:1] or mask.dtype != torch.bool:
+                raise ValueError(f"Cached audio mask has the wrong shape or type: {name}")
             features.append(feature.to(torch.float32))
+            masks.append(mask)
             captions.append(caption)
             names.append(name)
-        lengths = torch.tensor([feature.shape[0] for feature in features])
         raw = torch.nn.utils.rnn.pad_sequence(features, batch_first=True)
-        mask = torch.arange(raw.shape[1])[None, :] < lengths[:, None]
+        mask = torch.nn.utils.rnn.pad_sequence(masks, batch_first=True, padding_value=False)
         audio_batch = {"raw_features": raw, "attention_mask": mask}
         return audio_batch, captions, names

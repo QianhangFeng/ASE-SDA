@@ -1,5 +1,5 @@
 #!/bin/bash
-# Smoke test: 1 epoch on 20 training batches + 2 validation batches (incl. SPIDEr scoring).
+# Diagnostic smoke: 1 epoch on 20 training batches + 2 validation batches (no COCO scoring).
 # Submit from the ASE-SDA folder:  sbatch hpc/smoke_test.sbatch
 #SBATCH --job-name=asesda-smoke
 #SBATCH --nodes=1
@@ -14,10 +14,6 @@
 set -euo pipefail
 echo "Job $SLURM_JOB_ID on $(hostname) at $(date)"
 nvidia-smi || true
-
-# Java for METEOR / SPICE. Check the module name with: module avail java
-module load jdk 2>/dev/null || module load java 2>/dev/null || echo "WARNING: no Java module loaded"
-java -version
 
 # Python environment created as in SETUP.md. Adjust to however you activate it on the cluster.
 source "$(conda info --base)/etc/profile.d/conda.sh"

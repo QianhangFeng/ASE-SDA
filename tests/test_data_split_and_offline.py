@@ -9,6 +9,7 @@ from unittest.mock import patch
 import torch
 
 from data_handling.captionmodule import Data_iter
+from models.consolidated_features import ConsolidatedFeatureStore
 from models.feature_cache import OfflineFeatureStore
 
 
@@ -63,11 +64,15 @@ class DataSplitAndOfflineTests(unittest.TestCase):
 
     def populate_cache(self, config):
         store = OfflineFeatureStore(self.cache_root)
+        consolidated = ConsolidatedFeatureStore(self.cache_root)
         identity = store.identity_from_config(config)
         for split, (wav, _) in self.paths.items():
             store.save(
                 config["audio_encoder_args"]["model_arch"], split, wav,
                 torch.ones(3, 4), {"windows": [{"frequency_patches": 1}]}, identity,
+            )
+            consolidated.consolidate(
+                config["audio_encoder_args"]["model_arch"], split, [wav], identity, store,
             )
 
     def test_split_loaders_use_only_their_own_captions_and_cache(self):
@@ -87,6 +92,7 @@ class DataSplitAndOfflineTests(unittest.TestCase):
                 self.assertEqual(set(train.dataset.splits), {"development"})
                 self.assertEqual(set(validation.dataset.splits), {"validation"})
                 self.assertEqual(set(evaluation.dataset.splits), {"evaluation"})
+                self.assertEqual(train.dataset.record_indices, [0] * 5)
                 for wav, _ in self.paths.values():
                     wav.unlink()
                 with (
@@ -96,6 +102,7 @@ class DataSplitAndOfflineTests(unittest.TestCase):
                           side_effect=AssertionError("WAV decoded")),
                     patch("data_handling.audio_preprocessing.SpecExtractor",
                           side_effect=AssertionError("spectrogram created")),
+                    patch("torch.load", side_effect=AssertionError("per-sample feature load")),
                 ):
                     train_batch = next(iter(train))
                     val_batch = next(iter(validation))
@@ -115,11 +122,42 @@ class DataSplitAndOfflineTests(unittest.TestCase):
         config = self.config("dasheng")
         self.populate_cache(config)
         module = Data_iter(config)
-        validation = module.val_dataloader()
-        cache_path = module.store.path_for("dasheng", "validation", self.paths["validation"][0])
+        cache_path = module.store.path_for("dasheng", "validation")
         cache_path.unlink()
-        with self.assertRaisesRegex(FileNotFoundError, "offline dasheng cache"):
-            next(iter(validation))
+        with self.assertRaisesRegex(FileNotFoundError, "consolidated offline dasheng cache"):
+            module.val_dataloader()
+
+    def test_partial_split_requires_explicit_smoke_selection(self):
+        config = self.config("dasheng")
+        self.populate_cache(config)
+        wav, captions = self.paths["development"]
+        with captions.open("a", newline="") as stream:
+            csv.writer(stream).writerow(["uncached.wav", *["extra caption"] * 5])
+        with self.assertRaisesRegex(FileNotFoundError, "uncached.wav"):
+            Data_iter(config).train_dataloader()
+        config["training"] = {"offline_smoke_unique_per_split": 1}
+        loader = Data_iter(config).train_dataloader()
+        self.assertEqual(len(loader.dataset), 5)
+        self.assertEqual(loader.dataset.record_indices, [0] * 5)
+
+    def test_spawn_worker_preserves_order_and_masks_in_both_modes(self):
+        config = self.config("dasheng")
+        self.populate_cache(config)
+        config["data_args"]["num_workers"] = 1
+        results = []
+        for loading in ("mmap", "preload"):
+            with self.subTest(loading=loading):
+                config["audio_encoder_args"]["offline_loading"] = loading
+                loader = Data_iter(config).val_dataloader()
+                audio, captions, names = list(loader)[0]
+                self.assertTrue(audio["attention_mask"].all())
+                self.assertEqual(names, ["validation.wav"])
+                if loading == "preload":
+                    self.assertTrue(loader.dataset[0][0]["features"].is_shared())
+                results.append((audio, captions, names))
+                del loader
+        self.assertEqual(results[0][1:], results[1][1:])
+        torch.testing.assert_close(results[0][0], results[1][0], rtol=0, atol=0)
 
     def test_online_loader_paths_are_split_isolated(self):
         config = self.config("dasheng")

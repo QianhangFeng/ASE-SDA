@@ -371,9 +371,10 @@ class BartCaptionModel(pl.LightningModule):
             self.log("val_selected_beam_size", self.selected_beam_size, sync_dist=True)
         else:
             selected_index = 0
-        spider = spiders[selected_index]
+            self.log("eval_selected_beam_size", self.selected_beam_size, sync_dist=True)
 
-        self.log(f"{stage}_spider", value=spider, sync_dist=True)
+        for name, result in metrics[selected_index].items():
+            self.log(f"{stage}_{name}", value=result["score"], sync_dist=True)
         self.save_captions(captions_preds, captions_gt, spiders,
                            beam_sizes=beam_sizes, stage=stage)
 
@@ -383,16 +384,18 @@ class BartCaptionModel(pl.LightningModule):
                       beam_sizes=(2, 3, 4), stage="val"):
         """Save generated captions and references to a stage-specific CSV.
 
-        Each scored epoch writes <stage>_captions_epochXX.csv into the run's
-        logging folder, with one column per tested beam size and five references.
+        Each scored epoch writes <stage>_captions_epochXX.csv into the matching
+        validation or evaluation run, with one column per beam and five references.
         """
         log_dir = getattr(self.logger, "log_dir", None) if self._trainer is not None else None
         if not log_dir or not self.trainer.is_global_zero:
             return
+        if stage == "val":
+            log_dir = self.config.get("run", {}).get("training_validation_dir", log_dir)
         os.makedirs(log_dir, exist_ok=True)
         path = os.path.join(log_dir, f"{stage}_captions_epoch{self.current_epoch:02d}.csv")
         ref_keys = sorted(k for k in captions_gt[0] if k.startswith("caption_"))
-        with open(path, "w", newline="") as stream:
+        with open(path, "w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             writer.writerow(
                 ["file_name"] + [f"beam{b}_spider_{s:.4f}" for b, s in zip(beam_sizes, spiders)] + ref_keys

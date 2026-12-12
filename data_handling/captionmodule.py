@@ -9,6 +9,7 @@ from data_handling.text_transform import text_preprocess
 import json
 from pathlib import Path
 
+from models.consolidated_features import ConsolidatedFeatureStore
 from models.encoder_specs import resolve_audio_args
 from models.feature_cache import OfflineFeatureStore
 from data_handling.data_paths import resolve_clotho_paths
@@ -27,8 +28,8 @@ class Data_iter(pl.LightningDataModule):
             root = config["audio_encoder_args"].get("offline_cache_root")
             if not root:
                 raise ValueError("audio_encoder_args.offline_cache_root is required in offline mode.")
-            self.store = OfflineFeatureStore(root)
-            self.identity = self.store.identity_from_config(config)
+            self.store = ConsolidatedFeatureStore(root)
+            self.identity = OfflineFeatureStore.identity_from_config(config)
             self.collator = OfflineAudioCollator(self.config)
         else:
             self.collator = AudioCollator(self.config)
@@ -178,70 +179,59 @@ class Total_dataset(Dataset):
 
 
 class CachedCaptionDataset(Dataset):
-    """Read one cached clip per caption without opening source audio."""
+    """Keep the original caption order and index consolidated audio by clip."""
 
     def __init__(self, source, config, store, identity, splits):
         self.source = source
-        self.config = config
-        self.store = store
-        self.identity = identity
         self.splits = splits
-        self.encoder = config["audio_encoder_args"]["model_arch"]
-        if len(splits) != len(source.wav_paths):
+        encoder_args = config["audio_encoder_args"]
+        encoder = encoder_args["model_arch"]
+        if len(splits) != len(source.wav_paths) or len(set(splits)) != 1:
             raise ValueError("Audio cache split mapping does not match the dataset.")
+        split = splits[0]
+        self.features = store.open(
+            encoder, split, identity, loading=encoder_args.get("offline_loading", "mmap"),
+            share_memory=config["data_args"]["num_workers"] > 0,
+        )
         smoke_limit = config.get("training", {}).get("offline_smoke_unique_per_split")
-        if smoke_limit is None:
-            self.indices = list(range(len(source.wav_paths)))
-        else:
-            seen = {}
-            self.indices = []
-            for index, (path, split) in enumerate(zip(source.wav_paths, splits)):
-                distinct = seen.setdefault(split, set())
-                if path in distinct:
-                    self.indices.append(index)
-                elif len(distinct) < smoke_limit and store.load(
-                    self.encoder, split, path, identity
-                ) is not None:
-                    distinct.add(path)
-                    self.indices.append(index)
-        # Initialize the trainable projection without instantiating pretrained weights.
-        for index in self.indices:
-            path, split = source.wav_paths[index], splits[index]
-            record = store.load(self.encoder, split, path, identity)
-            if record is not None:
-                width = record["features"].shape[1]
-                frequency_patches = (
-                    record["metadata"]["windows"][0]["frequency_patches"]
-                    if self.encoder == "clap" else 1
-                )
-                configured = config["audio_encoder_args"].get("offline_feature_dim")
-                if configured is not None and configured != width:
-                    raise ValueError("Cache feature dimensions differ across dataset splits.")
-                configured_frequency = config["audio_encoder_args"].get("offline_frequency_patches")
-                if configured_frequency is not None and configured_frequency != frequency_patches:
-                    raise ValueError("Cache frequency geometry differs across dataset splits.")
-                config["audio_encoder_args"]["offline_feature_dim"] = width
-                config["audio_encoder_args"]["offline_frequency_patches"] = frequency_patches
-                break
-        else:
-            raise FileNotFoundError(f"No valid {self.encoder} cached features found for this dataset.")
+        selected = {}
+        self.indices = []
+        self.record_indices = []
+        for index, path in enumerate(source.wav_paths):
+            if path not in selected:
+                if smoke_limit is not None and len(selected) >= smoke_limit:
+                    continue
+                record_index = self.features.index_for(path)
+                if record_index is None:
+                    if smoke_limit is not None:
+                        continue
+                    raise FileNotFoundError(
+                        f"Missing audio {path!r} from consolidated offline {encoder} cache "
+                        f"({split}). Extract or migrate the complete split before training."
+                    )
+                selected[path] = record_index
+            self.indices.append(index)
+            self.record_indices.append(selected[path])
+        if not self.indices:
+            raise FileNotFoundError(f"No matching {encoder} features found for {split}.")
+
+        # Initialize the projection from archive geometry without a pretrained backbone.
+        width = self.features.feature_dim
+        frequency_patches = self.features.frequency_patches
+        if encoder_args.get("offline_feature_dim") not in (None, width):
+            raise ValueError("Cache feature dimensions differ across dataset splits.")
+        if encoder_args.get("offline_frequency_patches") not in (None, frequency_patches):
+            raise ValueError("Cache frequency geometry differs across dataset splits.")
+        encoder_args["offline_feature_dim"] = width
+        encoder_args["offline_frequency_patches"] = frequency_patches
 
     def __len__(self):
         return len(self.indices)
 
     def __getitem__(self, index):
+        record = self.features[self.record_indices[index]]
         index = self.indices[index]
         path = self.source.wav_paths[index]
-        split = self.splits[index]
-        record = self.store.load(
-            self.encoder, split, path, self.identity,
-            expected_dim=self.config["audio_encoder_args"]["offline_feature_dim"],
-        )
-        if record is None:
-            raise FileNotFoundError(
-                f"Missing, stale, or invalid offline {self.encoder} cache for {path!r} "
-                f"({split}). Run tools.cache_audio_features for this split."
-            )
         caption = self.source.captions[index]
         if isinstance(caption, list):
             caption = [text_preprocess(value) for value in caption]

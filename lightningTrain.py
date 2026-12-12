@@ -1,17 +1,20 @@
 """Train, validate, or evaluate the captioner with CLAP, Dasheng or BEATs."""
 
 import argparse
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytorch_lightning as pl
 import torch
+from filelock import FileLock
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.loggers import CSVLogger
-from ruamel.yaml import YAML
 
 from data_handling.captionmodule import Data_iter
+from data_handling.data_paths import resolve_clotho_paths
 from models.encoder_specs import ENCODER_SPECS, encoder_spec, resolve_audio_args
 from models.new_bart_token_enc import BartCaptionModel
+from tools.experiments import Experiment, ExperimentCheckpoint, checkpoint_source, read_config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -41,7 +44,8 @@ def load_initial_weights(model, path):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default=PROJECT_ROOT / "settings" / "settings.yaml")
+    parser.add_argument("--config", type=Path,
+                        help="YAML settings (default: checkpoint's saved settings, or settings/settings.yaml)")
     parser.add_argument("--mode", choices=("train", "validate", "evaluate"), default="train")
     parser.add_argument("--encoder", choices=tuple(ENCODER_SPECS))
     parser.add_argument("--epochs", type=int, help="Number of training epochs (overrides config)")
@@ -49,14 +53,18 @@ def parse_args():
     parser.add_argument("--num-workers", type=int, help="DataLoader workers (overrides config)")
     parser.add_argument("--limit-train-batches", type=int,
                         help="Limit batches per epoch for a quick training check")
+    parser.add_argument("--limit-val-batches", type=int,
+                        help="Limit validation batches for a bounded training/validation check")
     parser.add_argument("--skip-validation", action="store_true",
                         help="Diagnostic training only: no best checkpoint or final evaluation")
-    parser.add_argument("--exp-name", help="Output experiment name (overrides config)")
+    parser.add_argument("--exp-name", help="Descriptive experiment label (not an output path)")
     parser.add_argument("--encoder-model", help="Hugging Face model id or local model directory")
     parser.add_argument("--beats-checkpoint", help="Official BEATs pre-trained .pt checkpoint")
     parser.add_argument("--feature-mode", choices=("online", "offline"),
                         help="Run the audio encoder or read offline raw feature cache")
     parser.add_argument("--offline-cache-root", help="Root containing encoder/split caches")
+    parser.add_argument("--offline-loading", choices=("mmap", "preload"),
+                        help="Map split feature tensors or preload them into CPU memory")
     parser.add_argument("--checkpoint", help="Resume, validate, or evaluate a same-encoder Lightning .ckpt")
     parser.add_argument("--init-weights", help="Warm-start non-encoder weights from an older .pt/.ckpt")
     parser.add_argument("--smoke", action="store_true",
@@ -64,12 +72,11 @@ def parse_args():
     args = parser.parse_args()
     if args.checkpoint and args.init_weights:
         parser.error("--checkpoint and --init-weights cannot be combined")
-    if args.mode == "validate" and not (args.checkpoint or args.init_weights):
-        parser.error("validation requires --checkpoint or --init-weights")
-    if args.mode == "evaluate" and (not args.checkpoint or args.init_weights):
-        parser.error("evaluation requires --checkpoint and cannot use --init-weights")
-    if args.mode != "train" and (args.epochs is not None or args.skip_validation or args.smoke):
-        parser.error("--epochs, --skip-validation, and --smoke require --mode train")
+    if args.mode != "train" and not args.checkpoint:
+        parser.error("standalone validation and evaluation require --checkpoint")
+    if args.mode != "train" and (args.epochs is not None or args.skip_validation or args.smoke
+                                 or args.limit_train_batches is not None):
+        parser.error("--epochs, --skip-validation, --smoke and --limit-train-batches require --mode train")
     if args.epochs is not None and args.epochs <= 0:
         parser.error("--epochs must be positive")
     if args.batch_size is not None and args.batch_size <= 0:
@@ -78,16 +85,18 @@ def parse_args():
         parser.error("--num-workers must be non-negative")
     if args.limit_train_batches is not None and args.limit_train_batches <= 0:
         parser.error("--limit-train-batches must be positive")
-    if args.smoke and (args.epochs is not None or args.limit_train_batches is not None):
-        parser.error("--smoke already sets epochs and train-batch limit")
+    if args.limit_val_batches is not None and (args.limit_val_batches <= 0 or args.mode == "evaluate"):
+        parser.error("--limit-val-batches must be positive and is not used by held-out evaluation")
+    if args.smoke and any(value is not None for value in
+                          (args.epochs, args.limit_train_batches, args.limit_val_batches)):
+        parser.error("--smoke already sets epochs and train/validation batch limits")
     return args
 
 
-def main():
-    args = parse_args()
-    with open(args.config, "r") as stream:
-        config = YAML(typ="safe", pure=True).load(stream)
-
+def resolve_config(args, config_path):
+    config = read_config(config_path)
+    config.pop("run", None)
+    training = config.setdefault("training", {})
     if args.exp_name:
         config["exp_name"] = args.exp_name
     if args.batch_size is not None:
@@ -95,9 +104,11 @@ def main():
     if args.num_workers is not None:
         config["data_args"]["num_workers"] = args.num_workers
     if args.epochs is not None:
-        config.setdefault("training", {})["epochs"] = args.epochs
+        training["epochs"] = args.epochs
     if args.limit_train_batches is not None:
-        config.setdefault("training", {})["limit_train_batches"] = args.limit_train_batches
+        training["limit_train_batches"] = args.limit_train_batches
+    if args.limit_val_batches is not None:
+        training["limit_val_batches"] = args.limit_val_batches
 
     encoder_args = config["audio_encoder_args"]
     if args.encoder:
@@ -111,105 +122,184 @@ def main():
         encoder_args["feature_mode"] = args.feature_mode
     if args.offline_cache_root:
         encoder_args["offline_cache_root"] = args.offline_cache_root
-    config["audio_args"] = resolve_audio_args(config)
+    if args.offline_loading:
+        encoder_args["offline_loading"] = args.offline_loading
+    if not encoder_args.get("model_name"):
+        encoder_args["model_name"] = encoder_spec(encoder_args["model_arch"])["model_name"]
+    encoder_args.setdefault("feature_mode", "online")
+    encoder_args.setdefault("offline_loading", "mmap")
+    config["audio_args"] = resolve_clotho_paths(resolve_audio_args(config), PROJECT_ROOT)
+    if encoder_args.get("offline_cache_root"):
+        encoder_args["offline_cache_root"] = str(Path(encoder_args["offline_cache_root"]).expanduser().resolve())
     if args.smoke:
         config["exp_name"] = f"{config['exp_name']}_smoke"
         # A one-epoch smoke run cannot contain a multi-epoch warmup.
         config["optim_args"]["warmup_epochs"] = 0
         config["optim_args"]["warmup_steps"] = 0
-        config.setdefault("training", {}).update(
+        training.update(
             epochs=1, limit_train_batches=20, limit_val_batches=2,
             smoke_test=True,
         )
         if encoder_args.get("feature_mode", "online") == "offline":
-            config["training"].update(
+            training.update(
                 offline_smoke_unique_per_split=2,
                 limit_train_batches=1,
                 limit_val_batches=1,
             )
-    if args.skip_validation:
-        config.setdefault("training", {})["limit_val_batches"] = 0
+    if args.mode == "train":
+        training["skip_validation"] = args.skip_validation or training.get("skip_validation", False)
+        if training["skip_validation"]:
+            training["limit_val_batches"] = 0
+    else:
+        if (training.get("smoke_test") or training.get("skip_validation")) and args.limit_val_batches is None:
+            training["limit_val_batches"] = 1.0
+        training["smoke_test"] = False
+        training["skip_validation"] = False
+        training.pop("offline_smoke_unique_per_split", None)
+    for key, default in {
+        "accelerator": "auto", "devices": 1, "precision": "32-true",
+        "limit_train_batches": 1.0, "limit_val_batches": 1.0, "limit_test_batches": 1.0,
+        "early_stopping_patience": 10, "smoke_test": False,
+    }.items():
+        training.setdefault(key, default)
+    return config
+
+
+def verify_caption_metrics():
+    from eval_metrics import verify_evaluation_environment
+
+    verify_evaluation_environment()
+
+
+def trainer_options(training, run_dir):
+    return {
+        "accelerator": training["accelerator"],
+        "devices": training["devices"],
+        "precision": training["precision"],
+        "default_root_dir": run_dir,
+        "num_sanity_val_steps": 0,
+        "limit_train_batches": training["limit_train_batches"],
+        "limit_val_batches": training["limit_val_batches"],
+        "limit_test_batches": training["limit_test_batches"],
+        "log_every_n_steps": 1,
+        "logger": CSVLogger(run_dir, name="", version="csv"),
+    }
+
+
+def fit_experiment(model, data, train_loader, val_loader, experiment, run_dir,
+                   config, args, checkpoint, score_captions):
+    training = config["training"]
+    monitor = "val_spider" if score_captions else None
+    model_checkpoint = ModelCheckpoint(
+        dirpath=experiment.checkpoints,
+        filename="{epoch:02d}-{val_spider:.4f}" if score_captions else "{epoch:02d}",
+        monitor=monitor, save_top_k=2 if score_captions else 0, mode="max", save_last=True,
+    )
+    callbacks = [ExperimentCheckpoint(experiment.id, run_dir.name), model_checkpoint]
+    if score_captions:
+        callbacks.append(EarlyStopping(
+            monitor=monitor, patience=training["early_stopping_patience"], mode="max",
+        ))
+    trainer = pl.Trainer(**trainer_options(training, run_dir),
+                         max_epochs=training["epochs"], callbacks=callbacks)
+    trainer.fit(model, train_dataloaders=train_loader, val_dataloaders=val_loader,
+                ckpt_path=str(checkpoint) if checkpoint else None)
+    if not score_captions:
+        return
+    if not model_checkpoint.best_model_path:
+        raise RuntimeError("Validation selected no best checkpoint; final evaluation cannot run.")
+    best_path = Path(model_checkpoint.best_model_path).resolve()
+    experiment.record_selection(best_path, model_checkpoint.best_model_score)
+    evaluation_id, evaluation_dir = experiment.new_run("evaluation")
+    evaluation_config = {**config, "run": {"id": evaluation_id, "mode": "evaluate"}}
+    experiment.record_run(evaluation_dir, evaluation_config, "evaluate", best_path, args,
+                          selected_on="validation", training_run_id=run_dir.name)
+    # The held-out split is opened only after validation selection has finished.
+    pl.Trainer(**trainer_options(training, evaluation_dir), enable_checkpointing=False).test(
+        model, dataloaders=data.test_dataloader(), ckpt_path=str(best_path),
+    )
+
+
+def main():
+    args = parse_args()
+    root = PROJECT_ROOT / "outputs" / "experiments"
+    checkpoint = Path(args.checkpoint).resolve(strict=True) if args.checkpoint else None
+    init_weights = str(Path(args.init_weights).resolve(strict=True)) if args.init_weights else None
+    experiment, saved_config, legacy = None, None, False
+    if checkpoint:
+        experiment, saved_config, legacy = checkpoint_source(
+            root, checkpoint, mode=args.mode, explicit_config=args.config,
+        )
+    config_path = args.config or saved_config or PROJECT_ROOT / "settings" / "settings.yaml"
+    config = resolve_config(args, config_path)
+    training = config["training"]
+    devices = training["devices"]
+    single_device = (str(devices) == "1" or (isinstance(devices, list) and len(devices) == 1)
+                     or (isinstance(devices, str) and devices.endswith(",") and devices[:-1].strip().isdigit()))
+    if not single_device:
+        raise ValueError("Managed experiments and corpus-level caption scoring require one Lightning device.")
+    if saved_config and not legacy:
+        source = read_config(saved_config)
+        for key in ("model_arch", "feature_mode"):
+            if config["audio_encoder_args"][key] != source["audio_encoder_args"][key]:
+                raise ValueError(f"A checkpoint requires the original audio_encoder_args.{key}. Use --init-weights to change it.")
+        if args.mode == "train" and any(training[key] != source["training"][key]
+                                        for key in ("skip_validation", "smoke_test")):
+            raise ValueError("Cannot change the validation policy when resuming full Lightning state.")
+        if args.mode == "evaluate" and any(config[name] != source[name] for name in
+                                           ("audio_args", "token_encoder_args", "text_decoder_args")):
+            raise ValueError("Held-out evaluation requires the checkpoint's recorded audio, split and model settings.")
+
+    score_captions = args.mode != "train" or not (training["skip_validation"] or training["smoke_test"])
+    if score_captions:
+        if args.mode != "evaluate" and not training["limit_val_batches"]:
+            raise ValueError("Full validation requires validation batches. Use --skip-validation for diagnostics.")
+        if args.mode != "validate" and not training["limit_test_batches"]:
+            raise ValueError("Held-out evaluation requires evaluation batches.")
+        verify_caption_metrics()
 
     pl.seed_everything(config["seed"], workers=True)
-    folder_name = (
-        f"{config['exp_name']}_{encoder_args['model_arch']}_"
-        f"lr_{config['optim_args']['lr']}_"
-        f"batch_{config['data_args']['batch_size']}_seed_{config['seed']}"
-    )
-    output_dir = PROJECT_ROOT / "outputs" / folder_name
-    log_dir = output_dir / {"train": "logging", "validate": "validation", "evaluate": "evaluation"}[args.mode]
-    log_dir.mkdir(parents=True, exist_ok=True)
-    data_iter = Data_iter(config)
-    if args.mode == "train":
-        train_loader = data_iter.train_dataloader()
-        val_loader = None if args.skip_validation else data_iter.val_dataloader()
-        config["optim_args"]["data_size"] = len(train_loader)
-    elif args.mode == "validate":
-        val_loader = data_iter.val_dataloader()
-    else:
-        test_loader = data_iter.test_dataloader()
-    model = BartCaptionModel(config)
-    if args.init_weights:
-        load_initial_weights(model, args.init_weights)
+    is_new = experiment is None
+    if is_new:
+        experiment = Experiment.create(root)
+    if legacy:
+        experiment.make_subdirectories()
+    config["experiment_id"] = experiment.id
+    print(f"Experiment ID: {experiment.id}\nOutputs: {experiment.directory}")
 
-    training = config.get("training", {})
-    trainer_options = {
-        "accelerator": training.get("accelerator", "auto"),
-        "devices": training.get("devices", 1),
-        "precision": training.get("precision", "32-true"),
-        "num_sanity_val_steps": 0,
-        "limit_train_batches": training.get("limit_train_batches", 1.0),
-        "limit_val_batches": training.get("limit_val_batches", 1.0),
-        "log_every_n_steps": 1,
-        "logger": CSVLogger(log_dir, name=config["exp_name"]),
-    }
-    if args.mode == "train":
-        models_dir = output_dir / "models"
-        models_dir.mkdir(parents=True, exist_ok=True)
-        if args.skip_validation or args.smoke:
-            callbacks = [ModelCheckpoint(
-                dirpath=models_dir, filename="{epoch:02d}",
-                monitor=None, save_top_k=0, save_last=True,
-            )]
+    stage = {"train": "logging", "validate": "validation", "evaluate": "evaluation"}[args.mode]
+    lock = FileLock(experiment.directory / ".training.lock", timeout=0) if args.mode == "train" else nullcontext()
+    with lock:
+        run_id, run_dir = experiment.new_run(stage)
+        config["run"] = {"id": run_id, "mode": args.mode}
+        data = Data_iter(config)
+        if args.mode == "train":
+            train_loader = data.train_dataloader()
+            val_loader = None if training["skip_validation"] else data.val_dataloader()
+            config["optim_args"]["data_size"] = len(train_loader)
+            if score_captions:
+                config["run"]["training_validation_dir"] = str(experiment.directory / "validation" / run_id)
+        elif args.mode == "validate":
+            val_loader = data.val_dataloader()
         else:
-            best_checkpoint = ModelCheckpoint(
-                dirpath=models_dir, filename="{epoch:02d}-{val_spider:.4f}",
-                monitor="val_spider", save_top_k=2, mode="max",
-            )
-            callbacks = [
-                best_checkpoint,
-                EarlyStopping(monitor="val_spider", patience=10, mode="max"),
-            ]
-        trainer_options.update({
-            "max_epochs": training["epochs"],
-            "callbacks": callbacks,
-        })
-        trainer = pl.Trainer(**trainer_options)
-        trainer.fit(
-            model, train_dataloaders=train_loader,
-            val_dataloaders=val_loader,
-            ckpt_path=args.checkpoint,
-        )
-        if not (args.skip_validation or args.smoke):
-            if not best_checkpoint.best_model_path:
-                raise RuntimeError("Validation selected no best checkpoint; final evaluation cannot run.")
-            # Test is held out until training and checkpoint selection have finished.
-            test_loader = data_iter.test_dataloader()
-            evaluation_options = {
-                "accelerator": trainer_options["accelerator"],
-                "devices": trainer_options["devices"],
-                "precision": trainer_options["precision"],
-                "logger": CSVLogger(output_dir / "evaluation", name=config["exp_name"]),
-            }
-            pl.Trainer(**evaluation_options).test(
-                model, dataloaders=test_loader, ckpt_path=best_checkpoint.best_model_path,
-            )
-    elif args.mode == "validate":
-        trainer = pl.Trainer(**trainer_options)
-        trainer.validate(model, dataloaders=val_loader, ckpt_path=args.checkpoint)
-    else:
-        trainer = pl.Trainer(**trainer_options)
-        trainer.test(model, dataloaders=test_loader, ckpt_path=args.checkpoint)
+            test_loader = data.test_dataloader()
+        if is_new:
+            experiment.record_creation(config, PROJECT_ROOT, init_weights)
+        operation = "resume" if args.mode == "train" and checkpoint else args.mode
+        experiment.record_run(run_dir, config, operation, checkpoint, args,
+                              source_config=str(Path(config_path).resolve()), legacy_checkpoint=legacy)
+        model = BartCaptionModel(config)
+        if init_weights:
+            load_initial_weights(model, init_weights)
+        if args.mode == "train":
+            fit_experiment(model, data, train_loader, val_loader, experiment, run_dir,
+                           config, args, checkpoint, score_captions)
+        else:
+            trainer = pl.Trainer(**trainer_options(training, run_dir), enable_checkpointing=False)
+            if args.mode == "validate":
+                trainer.validate(model, dataloaders=val_loader, ckpt_path=str(checkpoint))
+            else:
+                trainer.test(model, dataloaders=test_loader, ckpt_path=str(checkpoint))
 
 
 if __name__ == "__main__":

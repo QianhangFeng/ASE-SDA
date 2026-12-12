@@ -1,22 +1,20 @@
-# ASE-SDA: From Source Code to Training with Offline Features
-
-For the source-level findings, before/after data flow, encoder mask table, and
-executed verification, see [TRAINING_PIPELINE_AUDIT.md](./TRAINING_PIPELINE_AUDIT.md).
+# ASE-SDA: Clotho Audio Captioning
 
 This project performs automatic audio captioning with the Clotho dataset. Run all commands below from the **repository root**. The Git repository includes the `clotho_captions_*.csv` files for all three splits, but **does not include the audio, pretrained audio-model weights, or feature caches**.
 
 ## 1. Environment
 
-The root-level `pyproject.toml` and `uv.lock` were created from the packages installed in the current development `.venv`. The `venv-snapshot` group is enabled by default to retain its additional packages. This snapshot targets **Python 3.12 on Windows with PyTorch 2.11.0 + CUDA 12.8**. Running `uv sync --locked --dry-run` against the original `.venv` reported no changes. You need an NVIDIA driver compatible with this CUDA build. For CPU-only use, another CUDA version, or Linux, adjust the PyTorch versions and package index in `pyproject.toml` and regenerate the lock with `uv lock`; do not assume this environment snapshot is portable unchanged.
+The locked environment targets **Python 3.12 on Windows with PyTorch 2.11.0 + CUDA 12.8**. Use an NVIDIA driver compatible with CUDA 12.8. For a different OS or PyTorch build, see [SETUP.md](./SETUP.md).
 
 ```powershell
 git clone https://github.com/charinim/ASE-SDA.git
 cd ASE-SDA
 uv python install 3.12
 uv sync --locked
+uv run --locked -m tools.setup_caption_evaluation
 ```
 
-The examples below use `uv run --locked` to invoke the project environment. If `.venv` is already activated, you can use `python` instead. `requirements.txt` is an older, broadly versioned dependency list, not an exact snapshot of the current `.venv`. Its `gensim`, `matplotlib`, and `scikit-image` packages were not installed in the original `.venv` and are therefore not included in that snapshot. Full SPIDEr evaluation also requires the external `coco_caption` package, Java, and the relevant evaluation dependencies; see [SETUP.md](./SETUP.md#2-caption-metrics-coco_caption). Until those are installed, you can train with `--skip-validation`, but that will not select a best checkpoint by SPIDEr.
+The last command installs the pinned Java runtime and SPICE resources. It is part of the normal setup for SPIDEr-based training and evaluation. See [SETUP.md](./SETUP.md#2-caption-metrics) for versions, a system-Java option, and troubleshooting.
 
 ## 2. Download the Clotho Audio
 
@@ -59,56 +57,69 @@ For example, run `Get-ChildItem data/clotho/development -Filter *.wav | Measure-
 
 ## 3. Precompute and Save Audio Features
 
-Start with the default **Dasheng** encoder to check the workflow. The first extraction needs internet access to download `mispeech/dasheng-base`; alternatively, use `--model-name` to point to a model directory already downloaded locally. First extract two clips from each split as a preflight, then run the full job without `--limit`:
+Start with **Dasheng**. The first extraction downloads `mispeech/dasheng-base`; use `--model-name` to point to an existing model directory. Use a separate cache root for the optional two-clip preflight, then run the full extraction without `--limit`:
 
 ```powershell
-uv run --locked -m tools.cache_audio_features --cache-dir outputs/audio_features --encoder dasheng --split development --split validation --split evaluation --limit 2 --batch-size 2 --num-workers 0
-uv run --locked -m tools.cache_audio_features --cache-dir outputs/audio_features --encoder dasheng --split development --split validation --split evaluation --batch-size 8 --num-workers 4 --storage-dtype fp32
+uv run --locked -m tools.cache_audio_features --cache-dir outputs/audio_features_preview --encoder dasheng --limit 2 --batch-size 2 --num-workers 0
+uv run --locked -m tools.cache_audio_features --cache-dir outputs/audio_features --encoder dasheng --batch-size 8 --num-workers 4 --storage-dtype fp32
 ```
 
-Extraction uses CUDA when available and otherwise uses the CPU; pass `--device cpu` to select it explicitly. You can replace `dasheng` with `clap` or `beats`, or repeat `--encoder` to process several encoders. With no `--encoder`, the script processes all three. **BEATs additionally requires** an official pretrained checkpoint supplied with `--beats-checkpoint /path/to/BEATs_iter3.pt` and the official `microsoft/unilm/beats` code on `PYTHONPATH`. Default model IDs for CLAP and Dasheng are defined in [models/encoder_specs.py](./models/encoder_specs.py).
+Extraction uses CUDA when available; use `--device cpu` to override it. Omit `--split` to process all three splits, or repeat `--split` to choose specific ones. Replace `dasheng` with `clap` or `beats`, repeat `--encoder`, or omit it to process all three. **BEATs extraction** needs the official source on `PYTHONPATH` and `--beats-checkpoint` pointing to the official weights; see [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md).
 
-The unprojected features for each audio file are saved as `.pt` files under `outputs/audio_features/<encoder>/<split>/<hash-prefix>/<audio-path-hash>.pt`. An audio clip's five captions share one feature record. A repeated run skips valid cached records; use `--overwrite` to recompute them. The script reports written, skipped, and failed counts, token lengths, dimensions, and other statistics. It exits with a nonzero status if any audio file fails.
+Training reads `outputs/audio_features/<encoder>/<split>.pt` directly: one contiguous token tensor plus clip IDs, offsets, masks and encoder/preprocessing metadata per split. An audio clip's five captions share the same feature slice. Extraction resumes from valid per-audio staging records; once the complete split passes validation, it atomically publishes the consolidated file. Those staging records are not read by training. Allow disk space for the staging records and temporary copies during consolidation.
 
-**Extraction and training must use the same encoder, model ID/revision, BEATs checkpoint identity, sample rate, and audio window/truncation settings.** If extraction uses `--model-name` for a local model, pass the same path to training with `--encoder-model`. Changing relevant settings invalidates its cached record. Offline mode requires a frozen audio backbone. It ignores audio-only augmentation settings (`random_crop`, `mixup`, and `use_spec`) and never reads WAV files or loads audio-backbone weights. A missing or incompatible cache record is an error, not an online fallback. See [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md) for cache details.
+To migrate existing per-audio `.pt` files without running the encoders, add `--migrate-only`. By default the command migrates records already in `--cache-dir`; pass `--legacy-cache-dir` if they are elsewhere:
+
+```powershell
+uv run --locked -m tools.cache_audio_features --migrate-only --cache-dir outputs/audio_features --encoder dasheng
+```
+
+**Extraction, migration, and training compatibility settings must match**, including encoder, model ID/revision, BEATs checkpoint identity, and preprocessing. If extraction used `--model-name`, use the same value with `--encoder-model` for training. Offline mode requires a frozen backbone, disables waveform-only augmentation, and does not read WAV files or load pretrained audio backbones. Missing or incompatible features fail explicitly. For storage precision and migration details, see [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md).
 
 ## 4. Train Using Precomputed Features
 
-Preflight (only a few batches; **not a full training run**):
+Train with all three consolidated splits and the evaluation dependencies installed:
 
 ```powershell
-uv run --locked lightningTrain.py --mode train --encoder dasheng --feature-mode offline --offline-cache-root outputs/audio_features --smoke --num-workers 0
+uv run --locked lightningTrain.py --encoder dasheng --feature-mode offline --offline-loading mmap --exp-name dasheng_baseline
 ```
 
-Full experiment (first extract all three splits; install `coco_caption` and Java to enable SPIDEr-based selection and final evaluation):
+`mmap` is the default; the OS pages feature tensors into memory as needed. Use `--offline-loading preload` (or set `audio_encoder_args.offline_loading: preload`) to load complete split tensors into CPU memory. Preload shares the large tensors across spawned DataLoader workers; ensure sufficient RAM and use `--num-workers 0` if shared memory is constrained. `--batch-size`, `--num-workers`, and `--epochs` override the YAML. Set the warmup below the epoch count for a short scored run.
+
+For a first Windows run, try mmap with `--num-workers 0`. The [measured CLAP benchmark](./OFFLINE_FEATURE_BENCHMARK.md) compares worker startup, CPU and GPU throughput, memory, and I/O across all three loading strategies.
+
+For a diagnostic pipeline check against the optional preview cache, use `--smoke`. It runs caption generation but no metrics, best-checkpoint selection, or held-out evaluation. `--skip-validation` explicitly skips the entire validation stage. Neither flag is needed once the normal setup is complete.
 
 ```powershell
-uv run --locked lightningTrain.py --mode train --encoder dasheng --feature-mode offline --offline-cache-root outputs/audio_features
+uv run --locked lightningTrain.py --encoder dasheng --feature-mode offline --offline-cache-root outputs/audio_features_preview --smoke --batch-size 2 --num-workers 0
 ```
 
-If the SPIDEr dependencies are not installed yet, `--skip-validation` is available for diagnostic training only. It saves only the latest training state; it cannot select a best model or run the final evaluation:
+### Resume, warm-start, validate, or evaluate
 
 ```powershell
-uv run --locked lightningTrain.py --mode train --encoder dasheng --feature-mode offline --offline-cache-root outputs/audio_features --skip-validation
+$experiment = 'outputs/experiments/<experiment-id>'  # use the ID printed by training
+$last = Join-Path $experiment 'checkpoints/last.ckpt'
+$selection = Get-Content -Raw (Join-Path $experiment 'checkpoints/selection.json') | ConvertFrom-Json
+$best = Join-Path $experiment $selection.checkpoint
+
+uv run --locked lightningTrain.py --checkpoint $last --epochs 120
+uv run --locked lightningTrain.py --init-weights $best --encoder dasheng --feature-mode offline --exp-name dasheng_warm_start
+uv run --locked lightningTrain.py --mode validate --checkpoint $best
+uv run --locked lightningTrain.py --mode evaluate --checkpoint $best
 ```
 
-Add `--epochs 3 --batch-size 2 --num-workers 0 --exp-name my_run` to override those defaults. To resume training from a Lightning checkpoint for the same encoder, pass `--checkpoint outputs/<run>/models/<checkpoint>.ckpt`. To run validation separately, use `--mode validate --checkpoint ...`; to evaluate a validation-selected checkpoint separately, use `--mode evaluate --checkpoint ...`. A normal training run automatically loads its validation-selected best checkpoint for final evaluation, after fitting ends. The `--init-weights` option transfers only compatible non-audio-encoder parameters; it does **not** restore the full training state.
+`--checkpoint` in train mode restores Lightning model, optimizer, scheduler, and callback state in the **same experiment**. `--epochs` is the total epoch limit, not a number of additional epochs; the saved scheduler state is restored rather than restarted. `--init-weights` transfers compatible non-encoder tensors into a **new experiment** and starts a fresh training state. Resume and standalone commands default to the resolved config of the checkpoint's training invocation. See [SETUP.md](./SETUP.md#4-older-checkpoints) for checkpoints that predate experiment IDs.
 
 ## 5. Experiment Settings, Logs, and Checkpoints
 
-The defaults are in [settings/settings.yaml](./settings/settings.yaml): experiment name `val_1`, random seed 42, 100 epochs, training and validation batch size 8, and 8 DataLoader workers. The default encoder is Dasheng with a frozen audio backbone. The semantic encoder is a two-layer Q-Former with 32 query tokens. In online mode, mixup and spectrogram augmentation are enabled during training; offline mode disables both. The optimizer is AdamW with a base learning rate of `4e-6`, a Q-Former learning rate of `1e-4`, and weight decay of `1e-6`. Training uses one device, automatically selects the accelerator, and uses 32-bit precision. `optim_args.scheduler` selects `cosine` (default) or `step`; `scheduler_interval` selects epoch or optimizer-step updates. The default is a two-epoch linear warmup followed by cosine decay across the remaining epochs to `min_lr: 0`. For `step`, configure `step_size` and `gamma`; `min_lr` applies only to cosine. Scheduler and optimizer state are restored together when resuming a same-architecture Lightning checkpoint.
-
-The splits are disjoint by role: Clotho **development** is used only for optimization, **validation** for SPIDEr-based early stopping, beam-size selection, and best-checkpoint selection, and **evaluation** only once training and selection have completed. The validation-selected beam size is stored with the checkpoint, so evaluation does not tune decoding on held-out data. `--smoke` runs a one-epoch pipeline check without full SPIDEr scoring or final evaluation; it sets warmup length to zero for that one epoch only.
-
-Each run is written to `outputs/<exp_name>_<encoder>_lr_<lr>_batch_<batch-size>_seed_<seed>/`. For example, the default offline Dasheng run uses `outputs/val_1_dasheng_lr_4e-06_batch_8_seed_42/`. Its contents include:
+Each launch prints its UUID. `exp_name` is a label only; identical launches do not share directories. The defaults, including optimizer, scheduler, and DataLoader settings, are in [settings/settings.yaml](./settings/settings.yaml).
 
 | Path | Contents |
 | --- | --- |
-| `models/epoch=XX-val_spider=Y.YYYY.ckpt` | With full validation, Lightning keeps the top two checkpoints by validation SPIDEr. Early stopping has a patience of 10 validation epochs. |
-| `models/last.ckpt` | With `--smoke` or `--skip-validation`, the last checkpoint is saved instead; SPIDEr is not computed or used to select a model. |
-| `logging/<exp_name>/version_N/metrics.csv` | Lightning CSVLogger training-step and epoch losses, validation loss/SPIDEr, parameter-group learning rates, global step, and epoch. |
-| `logging/<exp_name>/version_N/val_captions_epochXX.csv` | Generated captions from each full validation epoch. This file is not written for smoke runs or when validation is skipped. |
-| `evaluation/<exp_name>/version_N/metrics.csv` | Final evaluation metrics from the validation-selected best checkpoint, separate from training/validation logs. |
-| `evaluation/<exp_name>/version_N/eval_captions_epochXX.csv` | Final evaluation captions and references. |
+| `config.yaml`, `metadata.json` | Original resolved config and experiment ID, label, encoder, seed, UTC creation time, Git commit (when available), and warm-start source. |
+| `checkpoints/` | `last.ckpt` for resuming and, with full validation, the top two checkpoints by validation SPIDEr. `selection.json` points to the winning checkpoint. |
+| `logging/<run-id>/` | Fit or resume config and provenance; `csv/metrics.csv` contains train and validation metrics. |
+| `validation/<run-id>/` | Fit-time validation caption CSVs, or a standalone validation invocation with its own config, checkpoint provenance, captions and `csv/metrics.csv`. |
+| `evaluation/<run-id>/` | Automatic or standalone held-out invocation, with checkpoint provenance, config, captions and `csv/metrics.csv`. |
 
-Logs from `--mode validate` go under `validation/` in the same experiment directory. Git ignores `outputs/`, including the feature cache and checkpoints, so back up any checkpoints you need to keep.
+Clotho **development** is used for optimization, **validation** for SPIDEr-based early stopping and selection of beam size and checkpoint, and **evaluation** only after selection. The selected beam travels with its checkpoint. Standalone evaluation requires the validation-selected checkpoint and never sweeps beams. Git ignores `outputs/`; back up the entire experiment directory to retain checkpoints and their configuration/provenance.

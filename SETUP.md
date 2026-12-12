@@ -1,131 +1,50 @@
-# Setup for training
+# Environment and evaluation setup
 
-How the audio encoders work is described in `ENCODER_MIGRATION.md`. This file
-covers what has to be installed and downloaded before training runs.
+Run these commands from the repository root. See the [README](./README.md) for Clotho downloads, offline feature migration, and the experiment commands.
 
-## 1. Environment
+## 1. Python environment
 
-Python 3.10 or newer (3.10 to 3.12 tested in practice; avoid 3.13+ for now).
-
-```bash
-python3.11 -m venv .venv && source .venv/bin/activate    # or a conda env
-pip install torch torchaudio   # pick the build matching your CUDA version on the cluster
-pip install -r requirements.txt
-```
-
-## 2. Caption metrics (`coco_caption`)
-
-`eval_metrics.py` imports `coco_caption` (pycocotools and pycocoevalcap) to
-compute BLEU, METEOR, ROUGE-L, CIDEr, SPICE and SPIDEr at the end of each
-validation epoch. SPIDEr picks the best checkpoint and drives early stopping.
-It comes from the DCASE evaluation tools:
-
-```bash
-git clone https://github.com/audio-captioning/caption-evaluation-tools /tmp/cet
-cp -r /tmp/cet/coco_caption ./coco_caption
-```
-
-SPICE also needs two Stanford CoreNLP jars. `coco_caption/get_stanford_models.sh`
-downloads them from nlp.stanford.edu, which is often unreachable, so take them
-from Maven Central instead:
-
-```bash
-cd coco_caption/pycocoevalcap/spice/lib
-curl -LO https://repo1.maven.org/maven2/edu/stanford/nlp/stanford-corenlp/3.6.0/stanford-corenlp-3.6.0.jar
-curl -LO https://repo1.maven.org/maven2/edu/stanford/nlp/stanford-corenlp/3.6.0/stanford-corenlp-3.6.0-models.jar
-cd ../../../..
-```
-
-METEOR and SPICE run in Java. SPICE needs **Java 8 to 14** (it uses the
-Nashorn JavaScript engine, removed in Java 15); METEOR works with any version.
-SPICE uses about 8 GB of RAM and METEOR about 2 GB, so request at least 12 GB
-in batch jobs.
-
-Two local patches to `coco_caption` are needed (the folder is not in git, so
-apply them after copying it):
-
-- `pycocoevalcap/meteor/meteor.py`: add `'-a', os.path.join('data', 'paraphrase-en.gz')`
-  to `meteor_cmd`. Without it METEOR cannot find its paraphrase table when the
-  project path contains a space and dies with a `BrokenPipeError`.
-- `pycocoevalcap/spice/spice.py`: run `os.environ.get('SPICE_JAVA', 'java')`
-  instead of `'java'`, and leave out `-cache` on Apple Silicon (its LMDB
-  library is x86_64 only). Then point `SPICE_JAVA` at a Java 11 binary.
-
-On a Mac:
-
-```bash
-brew install openjdk openjdk@11
-export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
-export SPICE_JAVA=/opt/homebrew/opt/openjdk@11/bin/java
-```
-
-On the cluster, load a Java 8 or 11 module (`module avail java`) and the
-default `java` covers both.
-
-## 3. Data
-
-By default Clotho lives at `data/clotho/` inside this project:
-
-```text
-data/clotho/
-  development/  validation/  evaluation/
-  clotho_captions_development.csv
-  clotho_captions_validation.csv
-  clotho_captions_evaluation.csv
-```
-
-The `*_clotho_*_path` entries in `settings/settings.yaml` are resolved from
-the project root, regardless of the directory from which training is started.
-Absolute paths may instead be used for cluster data. Training uses only Clotho
-development, checkpoint selection and early stopping use only validation, and
-final testing uses only evaluation after checkpoint selection is complete.
-
-## 4. Encoder weights
-
-CLAP and Dasheng are downloaded from the Hugging Face Hub on first use, as is
-the `facebook/bart-base` config for the decoder, so the first run needs
-internet access (or a pre-filled `HF_HOME`). BEATs needs the official source on
-`PYTHONPATH` and a checkpoint passed with `--beats-checkpoint`; see
-`ENCODER_MIGRATION.md`.
-
-## 5. Run
-
-```bash
-python lightningTrain.py --mode train --smoke   # 1 short epoch to check everything runs
-python lightningTrain.py --mode train           # full training
-python lightningTrain.py --mode train --encoder clap
-```
-
-To train **each encoder for three complete training epochs** on the local
-Clotho files, run these commands from the project root in PowerShell. The
-current local setup has no `coco_caption` or Java, so `--skip-validation`
-disables SPIDEr scoring and saves `last.ckpt` after each epoch. Remove that
-flag only after installing the caption-metric dependencies in section 2.
-Batch size 2 and zero workers are conservative settings for the local Windows
-GPU; raise them if the hardware permits.
+The checked-in [UV lock](./uv.lock) targets Windows x64, Python 3.12, and PyTorch 2.11 with CUDA 12.8. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and an NVIDIA driver that supports that build, then run:
 
 ```powershell
-$env:HF_MODULES_CACHE = (Resolve-Path pretrained_models/hf_modules).Path
-$env:HF_HUB_OFFLINE = '1'  # all three audio weights and the BART config are cached locally
-$env:PYTHONPATH = (Resolve-Path pretrained_models/unilm/beats).Path
-
-& .venv/Scripts/python.exe lightningTrain.py --encoder dasheng --encoder-model pretrained_models/dasheng-base --epochs 3 --batch-size 2 --num-workers 0 --skip-validation
-& .venv/Scripts/python.exe lightningTrain.py --encoder clap --encoder-model pretrained_models/hf_cache/models--laion--clap-htsat-unfused/snapshots/8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a --epochs 3 --batch-size 2 --num-workers 0 --skip-validation
-& .venv/Scripts/python.exe lightningTrain.py --encoder beats --beats-checkpoint pretrained_models/BEATs_iter3_plus_AS2M.pt --epochs 3 --batch-size 2 --num-workers 0 --skip-validation
+uv python install 3.12
+uv sync --locked
+uv run --locked -m tools.setup_caption_evaluation
 ```
 
-Each run has its own encoder-named folder under `outputs/`. To verify the
-three-epoch loop quickly without processing the whole dataset, add
-`--limit-train-batches 1 --exp-name quick_check` to each command. This short
-check is not equivalent to three complete dataset passes.
+For Linux, macOS, or a CPU-only environment, use the PyTorch build and package index for your platform. The CUDA-pinned lock is not a portable substitute for that step; adapt the PyTorch entries in [pyproject.toml](./pyproject.toml) and regenerate the lock for the target environment. The Java setup command can also be run with `python -m tools.setup_caption_evaluation` in an already activated environment containing the pinned `pycocoevalcap` version.
 
-On a cluster: `sbatch hpc/smoke_test.sbatch` from this folder (edit its Java
-module and environment activation lines first).
+## 2. Caption metrics
 
-On a Mac, Lightning uses the Apple GPU (MPS); set
-`PYTORCH_ENABLE_MPS_FALLBACK=1` so operations MPS lacks fall back to the CPU.
+The project uses `pycocoevalcap==1.2` for the COCO scorer implementations and JARs. The local adapter uses audio IDs without needing the old DCASE checkout or modifying installed third-party files. The pinned wheel supplies the PTB tokenizer, METEOR 1.5 and its paraphrase table, and SPICE 1.0 and its companion libraries. The setup command downloads Temurin **11.0.29+7** and the **Stanford CoreNLP 3.6.0** code and models required by SPICE. It verifies published checksums and installs the shared resources under `outputs/evaluation_dependencies/`, not in any experiment. Allow internet access to PyPI, the Adoptium release on GitHub, and Maven Central during setup.
 
-A passing smoke run ends with `Trainer.fit stopped: max_epochs=1 reached`
-and saves `outputs/val_1_smoke_<encoder>_.../models/last.ckpt`.
-Smoke mode runs caption generation but skips SPIDEr scoring, checkpoint selection,
-and held-out evaluation; the point is to verify the training and validation paths.
+The Java scorer uses the original COCO tokenization and metrics: BLEU-1–4, METEOR, ROUGE-L, CIDEr, and SPICE. **SPIDEr = (CIDEr + SPICE) / 2**, both across the dataset and for each audio item. The adapter omits the optional native LMDB cache for portable SPICE execution; it does not change the score calculation. METEOR and SPICE have 2 GiB and 8 GiB heap limits respectively. Leave sufficient host memory in addition to the training process and any preloaded features. Third-party executables and models are acquired from their publishers, not redistributed in this repository; consult their upstream licenses before redistributing them.
+
+To use a cluster module or an installed Java runtime instead of downloading Temurin, point `ASE_SDA_JAVA` at its executable and run the same resource setup with `--system-java`:
+
+```powershell
+$env:ASE_SDA_JAVA = 'C:\path\to\jdk-11\bin\java.exe'  # replace with your installed path
+uv run --locked -m tools.setup_caption_evaluation --system-java
+```
+
+Use Java 11 if possible (SPICE 1.0 requires Java 8–14 for Nashorn). On a cluster, load a Java 11 module and set `ASE_SDA_JAVA` to its `java`, or use the bundled runtime on a supported platform. Set `ASE_SDA_EVALUATION_HOME` before setup and training to share the resources at a different location. Keep Java and the resources accessible from compute nodes. The bundled setup is verified on Windows x64; Linux and macOS have download paths but were not exercised with the Windows lock.
+
+To run the actual metric regression after setup:
+
+```powershell
+uv run --locked -m unittest discover -s tests -p test_caption_metrics.py -v
+```
+
+Full training, standalone validation, and evaluation fail with a setup error if required scoring resources cannot be found. `--skip-validation` and `--smoke` are diagnostic modes, not substitutes for that setup. They cannot produce a validation-selected checkpoint.
+
+The managed entry point runs on one Lightning device. It does not shard corpus scoring or manage experiment IDs across distributed training ranks. DataLoader workers are independent of this device count.
+
+## 3. Data and pretrained assets
+
+Follow the [Clotho download instructions](./README.md#2-download-the-clotho-audio). The bundled caption CSVs and configured paths keep development, validation, and evaluation separate. Clotho paths in [settings/settings.yaml](./settings/settings.yaml) are relative to the repository root unless given as absolute paths.
+
+The first normal run may download the `facebook/bart-base` decoder config. CLAP and Dasheng audio weights are downloaded only for online mode or audio feature extraction. BEATs extraction or online use requires the official source and weights documented in [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md). Offline training needs the matching consolidated features, not the WAVs, the audio backbone code, or its weight tensors.
+
+## 4. Older checkpoints
+
+Checkpoints made before experiment IDs did not save enough provenance to restore a managed experiment. Use `--init-weights <old-file>` to start a new experiment with compatible downstream weights. For standalone validation of a legacy Lightning checkpoint, supply its original `--config` and `--checkpoint`; the output records the checkpoint path and uses an ID derived from its prior run directory. Legacy held-out evaluation also requires that the checkpoint identifies itself as the validation SPIDEr best and contains the validation-selected beam size. Older diagnostic checkpoints without a selected beam cannot run held-out evaluation.

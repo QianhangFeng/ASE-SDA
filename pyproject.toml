@@ -5,10 +5,12 @@ description = "Audio captioning experiments with offline audio feature extractio
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "einops==0.8.2",
+    "filelock==4.5.0",
     "librosa==1.0.1",
     "loguru==0.8.0",
     "numpy==2.5.5",
     "pandas==3.1.2",
+    "pycocoevalcap==1.2",
     "pytorch-lightning==2.6.6",
     "ruamel-yaml==0.19.1",
     "soundfile==0.14.0",
