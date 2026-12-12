@@ -1,7 +1,6 @@
 """Batched audio backbones with variable-length token outputs."""
 
 import math
-from pathlib import Path
 
 import torch
 from torch import nn
@@ -9,6 +8,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from models.audio_encoder_config import AudioEncoderConfig
 from models.feature_cache import FeatureCache
+from models.pretrained_resources import beats_checkpoint_path, hub_model_input
 
 
 class ClapBackend(nn.Module):
@@ -19,9 +19,14 @@ class ClapBackend(nn.Module):
         # The unfused CLAP checkpoint stores its audio weights under
         # audio_model.audio_encoder.*. Loading it as ClapAudioModel directly
         # leaves the backbone randomly initialized.
-        self.backbone = ClapAudioModelWithProjection.from_pretrained(
-            config.model_name, revision=config.revision
-        ).audio_model
+        source, kwargs = hub_model_input("clap", config.model_name, config.revision, weights=True)
+        model, loading = ClapAudioModelWithProjection.from_pretrained(
+            source, **kwargs, output_loading_info=True,
+        )
+        missing_audio = [key for key in loading["missing_keys"] if key.startswith("audio_model.")]
+        if missing_audio:
+            raise ValueError(f"CLAP checkpoint is missing audio backbone weights: {missing_audio}")
+        self.backbone = model.audio_model
         audio = self.backbone.audio_encoder
         if audio.enable_fusion:
             raise ValueError("This CLAP adapter requires an unfused checkpoint.")
@@ -66,10 +71,12 @@ class DashengBackend(nn.Module):
         super().__init__()
         from transformers import AutoModel
 
-        self.backbone = AutoModel.from_pretrained(
-            config.model_name, outputdim=None, revision=config.revision,
-            trust_remote_code=True,
+        source, kwargs = hub_model_input("dasheng", config.model_name, config.revision, weights=True)
+        self.backbone, loading = AutoModel.from_pretrained(
+            source, outputdim=None, trust_remote_code=True, output_loading_info=True, **kwargs,
         )
+        if loading["missing_keys"]:
+            raise ValueError(f"Dasheng checkpoint is missing weights: {loading['missing_keys']}")
         kwargs = self.backbone.config.encoder_kwargs
         self.feature_dim = int(kwargs["embed_dim"])
         self.patch_size = int(kwargs["patch_size"][-1])
@@ -91,17 +98,10 @@ class DashengBackend(nn.Module):
 class BeatsBackend(nn.Module):
     def __init__(self, config):
         super().__init__()
-        if not config.checkpoint_path:
-            raise ValueError("BEATs requires audio_encoder_args.checkpoint_path.")
-        checkpoint_path = Path(config.checkpoint_path).expanduser()
-        if not checkpoint_path.is_file():
-            raise FileNotFoundError(f"BEATs checkpoint not found: {checkpoint_path}")
-        try:
-            from BEATs import BEATs, BEATsConfig
-        except ImportError as exc:
-            raise ImportError("Put the official microsoft/unilm/beats code on PYTHONPATH.") from exc
+        from models.beats_loader import BEATs, BEATsConfig
 
-        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        self.checkpoint_path = beats_checkpoint_path(config.checkpoint_path, config.checkpoint_sha256)
+        checkpoint = torch.load(self.checkpoint_path, map_location="cpu", weights_only=True)
         beats_config = BEATsConfig(checkpoint["cfg"])
         if beats_config.finetuned_model:
             raise ValueError("Use a pretrained BEATs checkpoint, not a classifier checkpoint.")

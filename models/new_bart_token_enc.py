@@ -16,6 +16,7 @@ from tools.schedulers import build_scheduler
 
 from models.audio_encoder_config import AudioEncoderConfig
 from models.audio_encoder import AudioEncoderModel
+from models.bart_resources import bart_source
 from data_handling.aac_tokenizer import AACTokenizer
 from .token_encoder import TokenEncoder, Projection
 from .qformer_encoder import QFormerEncoder
@@ -104,9 +105,10 @@ class BartCaptionModel(pl.LightningModule):
 
         if self.decoder_pretrained:
             print("Use PreTrained BART")
-            self.tokenizer = BartTokenizer.from_pretrained(decoder_name)
+            source, options = bart_source(config["text_decoder_args"], config_only=False)
+            self.tokenizer = BartTokenizer.from_pretrained(source, **options)
             self.vocab_size = len(self.tokenizer)
-            self.decoder = BartForConditionalGeneration.from_pretrained(decoder_name)
+            self.decoder = BartForConditionalGeneration.from_pretrained(source, **options)
         else:
             print("Use Transformer")
             tokenizer_file = config["text_decoder_args"].get("tokenizer_path") or token_path
@@ -495,7 +497,10 @@ class BartCaptionModel(pl.LightningModule):
         return captions
      
     def config_Small(self, decoder_name):
-        bart_config = BartConfig.from_pretrained(decoder_name)
+        source, options = bart_source(
+            {**self.config["text_decoder_args"], "name": decoder_name}, config_only=True,
+        )
+        bart_config = BartConfig.from_pretrained(source, **options)
 
         bart_config.max_position_embeddings=self.config['text_decoder_args']['hidden_size']
         bart_config.decoder_ffn_dim=2048

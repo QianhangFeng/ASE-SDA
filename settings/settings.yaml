@@ -16,28 +16,28 @@ audio_args:
   # Relative Clotho paths are resolved from the ASE-SDA project root, not the shell cwd.
   # The local layout is data/clotho/{development,validation,evaluation}/ plus
   # data/clotho/clotho_captions_*.csv. Absolute cluster paths are also supported.
-  # AudioCaps and WavCaps paths are only read when add_ac / add_wc are True in
-  # data_handling/captionmodule.py (both False by default).
-  train_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/train"
+  # AudioCaps and WavCaps paths are retained for direct use of the legacy
+  # dataset classes. Managed Clotho training never reads them.
+  train_audiocaps_wav_path: "data/audiocaps/train"
   train_clotho_wav_path: "data/clotho/development"
-  val_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/val"
+  val_audiocaps_wav_path: "data/audiocaps/val"
   val_clotho_wav_path: "data/clotho/validation"
-  test_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/test"
+  test_audiocaps_wav_path: "data/audiocaps/test"
   test_clotho_wav_path: "data/clotho/evaluation"
 
-  train_wavcaps_wav_path: "/home/feng/desktop/data/audio/wavcaps/"
+  train_wavcaps_wav_path: "data/wavcaps"
 
-  train_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/train.csv"
+  train_audiocaps_csv_path: "data/audiocaps/train.csv"
   train_clotho_csv_path: "data/clotho/clotho_captions_development.csv"
-  val_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/val.csv"
+  val_audiocaps_csv_path: "data/audiocaps/val.csv"
   val_clotho_csv_path: "data/clotho/clotho_captions_validation.csv"
-  test_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/test.csv"
+  test_audiocaps_csv_path: "data/audiocaps/test.csv"
   test_clotho_csv_path: "data/clotho/clotho_captions_evaluation.csv"
 
-  train_wavcaps_json_path_as: "/home/feng/desktop/data/caption/wavcaps/as_final.json"
-  train_wavcaps_json_path_bbc: "/home/feng/desktop/data/caption/wavcaps/bbc_final.json"
-  train_wavcaps_json_path_fsd: "/home/feng/desktop/data/caption/wavcaps/fsd_final.json"
-  train_wavcaps_json_path_sb: "/home/feng/desktop/data/caption/wavcaps/sb_final.json"
+  train_wavcaps_json_path_as: "data/wavcaps/as_final.json"
+  train_wavcaps_json_path_bbc: "data/wavcaps/bbc_final.json"
+  train_wavcaps_json_path_fsd: "data/wavcaps/fsd_final.json"
+  train_wavcaps_json_path_sb: "data/wavcaps/sb_final.json"
 
 data_args:
   dataset: "Clotho"
@@ -56,8 +56,9 @@ audio_encoder_args:
   model_name: null # selected from model_arch, or set a trusted local/HF model
   pretrained: true
   freeze: true # freezes pretrained backbone; any width adapter remains trainable
-  checkpoint_path: null # required for beats (official pre-trained .pt)
-  revision: null # optional immutable Hugging Face revision
+  checkpoint_path: null # null uses the managed official BEATs checkpoint
+  checkpoint_sha256: null # set to verify an explicitly configured BEATs checkpoint
+  revision: null # null uses the pinned default; set an immutable revision for a custom Hub model
   backbone_batch_size: 16 # maximum windows per backbone call
   beats_window_seconds: null # optional BEATs memory limit; null uses the full clip
   cache_dir: null # persistent raw-backbone-feature cache when freeze is true
@@ -75,6 +76,7 @@ token_encoder_args:
 
 text_decoder_args:
   name: "facebook/bart-base" # facebook/bart-base, llama
+  revision: null # null pins the default facebook/bart-base revision
   pretrained: false # true
   hidden_size: 768
   pad_token_id: 1

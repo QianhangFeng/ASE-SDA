@@ -5,10 +5,12 @@ By default this visits all three encoders and development, validation, evaluatio
 Use --encoder and --split to select individual jobs; --limit is useful for a
 small preflight before a full run. Completed staging records are skipped before
 audio decoding. --migrate-only consolidates existing records without an encoder.
+--check verifies published caches without reading or downloading audio resources.
 """
 
 import argparse
 import copy
+import json
 import statistics
 import time
 import traceback
@@ -23,9 +25,10 @@ from data_handling.caption_dataset import AudioCaptionDataset, resample
 from data_handling.data_paths import resolve_clotho_paths
 from models.audio_encoder import AudioEncoderModel
 from models.audio_encoder_config import AudioEncoderConfig
-from models.consolidated_features import ConsolidatedFeatureStore
-from models.encoder_specs import ENCODER_SPECS, encoder_spec, resolve_audio_args
+from models.consolidated_features import ConsolidatedFeatureStore, _check_archive
+from models.encoder_specs import ENCODER_SPECS, resolve_audio_args
 from models.feature_cache import FeatureCache, OfflineFeatureStore
+from tools.resource_download import file_digest
 
 
 SPLITS = {"development": "train", "validation": "val", "evaluation": "test"}
@@ -65,6 +68,7 @@ class ExtractionCollator:
             return None, [], errors
         try:
             audio_batch, _, paths = self.audio_collator(valid)
+            audio_batch["preprocess_recipe"] = self.audio_collator.preprocessor.recipe
             return audio_batch, paths, errors
         except Exception as exc:
             # An individual short/broken waveform must not discard the rest of
@@ -96,6 +100,7 @@ class ExtractionCollator:
             "valid_units": [unit for part in parts for unit in part["valid_units"]],
             "sample_keys": [part["sample_keys"][0] for part in parts],
             "preprocess_fingerprint": parts[0]["preprocess_fingerprint"],
+            "preprocess_recipe": self.audio_collator.preprocessor.recipe,
             "window_size": parts[0]["window_size"],
         }
         return merged, paths, errors
@@ -167,25 +172,65 @@ def _publish(consolidated, store, encoder, split, paths, identity, args, legacy_
     print(f"[{encoder}/{split}] {len(paths)} audio records consolidated to {target}", flush=True)
 
 
+def _check_cache(consolidated, encoder, split, paths, identity, args):
+    target = consolidated.path_for(encoder, split)
+    if not target.is_file():
+        print(f"[{encoder}/{split}] missing: {target}", flush=True)
+        return 1
+    if args.check_crc:
+        try:
+            _check_archive(target)
+        except ValueError as exc:
+            print(f"[{encoder}/{split}] corrupted: {exc}", flush=True)
+            return 1
+    try:
+        with torch.inference_mode():
+            cached = consolidated.open(encoder, split, identity)
+            if cached.dtype != DTYPES[args.storage_dtype]:
+                raise ValueError(f"Storage precision is {cached.dtype}; expected {DTYPES[args.storage_dtype]}.")
+            if len(cached) != len(paths) or any(cached.index_for(path) is None for path in paths):
+                raise ValueError("Cache coverage does not match the requested caption CSV entries.")
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[{encoder}/{split}] incompatible: {exc}", flush=True)
+        return 1
+    print(f"[{encoder}/{split}] available: {target} ({len(paths)} entries; {cached.dtype})", flush=True)
+    return 0
+
+
 def run_job(config, encoder_name, split, args, store, consolidated, runtimes):
     started = time.perf_counter()
     config = copy.deepcopy(config)
     encoder_args = config["audio_encoder_args"]
     configured_encoder = encoder_args["model_arch"]
     encoder_args["model_arch"] = encoder_name
+    if encoder_name != configured_encoder or (
+        args.model_name and args.model_name != encoder_args.get("model_name")
+    ):
+        encoder_args["revision"] = None
     if args.model_name:
         encoder_args["model_name"] = args.model_name
     elif encoder_name != configured_encoder:
-        encoder_args["model_name"] = encoder_spec(encoder_name)["model_name"]
+        encoder_args["model_name"] = None
+    if args.revision:
+        encoder_args["revision"] = args.revision
     if args.beats_checkpoint and encoder_name == "beats":
+        if args.beats_checkpoint != encoder_args.get("checkpoint_path"):
+            encoder_args["checkpoint_sha256"] = None
         encoder_args["checkpoint_path"] = args.beats_checkpoint
+    if args.beats_checkpoint_sha256 and encoder_name == "beats":
+        encoder_args["checkpoint_sha256"] = args.beats_checkpoint_sha256
     encoder_args["freeze"] = True
     encoder_args["cache_dir"] = None  # The old lazy online cache is separate.
     config["audio_args"] = resolve_audio_args(config)
     identity = store.identity_from_config(config)
+    extraction = store.extraction_settings(config)
     paths = _paths_for_split(config, split)
-    if args.limit is not None and args.limit < len(paths):
+    partial = args.limit is not None and args.limit < len(paths)
+    if partial:
         paths = paths[:args.limit]
+    if args.check:
+        return _check_cache(consolidated, encoder_name, split, paths, identity, args)
+    if partial:
         target = consolidated.path_for(encoder_name, split)
         if target.exists():
             with torch.inference_mode():
@@ -228,8 +273,14 @@ def run_job(config, encoder_name, split, args, store, consolidated, runtimes):
             hidden_size=config["token_encoder_args"]["hidden_size"],
         )
         model = AudioEncoderModel(model_config).to(args.device).eval()
-        runtimes[encoder_name] = (model, FeatureCache.backbone_digest(model.backend))
-    model, backbone_digest = runtimes[encoder_name]
+        checkpoint_digest = (
+            file_digest(model.backend.checkpoint_path)
+            if encoder_name == "beats" and model_config.checkpoint_path else None
+        )
+        runtimes[encoder_name] = (model, FeatureCache.backbone_digest(model.backend), checkpoint_digest)
+    model, backbone_digest, checkpoint_digest = runtimes[encoder_name]
+    if checkpoint_digest is not None:
+        extraction["actual_checkpoint_sha256"] = checkpoint_digest
     loader = DataLoader(
         UniqueAudioDataset(pending, config["audio_args"]),
         batch_size=args.batch_size, num_workers=args.num_workers, shuffle=False,
@@ -282,6 +333,8 @@ def run_job(config, encoder_name, split, args, store, consolidated, runtimes):
             for path, features, metadata, sample_key in extracted:
                 visited += 1
                 try:
+                    metadata["extraction"] = extraction
+                    metadata["preprocessing"] = json.loads(audio_batch["preprocess_recipe"])
                     verify = verified < args.verify_samples
                     output_path = _save_record(
                         store, encoder_name, split, path, features, metadata, identity,
@@ -327,8 +380,13 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="settings/settings.yaml")
     parser.add_argument("--cache-dir", required=True)
-    parser.add_argument("--migrate-only", action="store_true",
-                        help="Consolidate existing per-audio files without running a backbone")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--migrate-only", action="store_true",
+                      help="Consolidate existing per-audio files without running a backbone")
+    mode.add_argument("--check", action="store_true",
+                      help="Check published cache identity, coverage, and precision without writing")
+    parser.add_argument("--check-crc", action="store_true",
+                        help="Also read all cache bytes to verify archive checksums (with --check)")
     parser.add_argument("--legacy-cache-dir",
                         help="Existing per-audio cache root for migration (defaults to --cache-dir)")
     parser.add_argument("--dataset", choices=("clotho",), default="clotho")
@@ -337,7 +395,9 @@ def parse_args():
     parser.add_argument("--split", action="append", choices=tuple(SPLITS),
                         help="May be repeated; default is all three Clotho splits")
     parser.add_argument("--model-name", help="Override Hugging Face model (single encoder only)")
-    parser.add_argument("--beats-checkpoint", help="Official BEATs pretrained checkpoint")
+    parser.add_argument("--revision", help="Override Hugging Face revision (single encoder only)")
+    parser.add_argument("--beats-checkpoint", help="Override the managed BEATs checkpoint")
+    parser.add_argument("--beats-checkpoint-sha256", help="Expected SHA-256 for an explicit BEATs checkpoint")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=4)
@@ -354,10 +414,12 @@ def parse_args():
         parser.error("--limit must be positive")
     if args.verify_samples < 0:
         parser.error("--verify-samples must be nonnegative")
-    if args.model_name and len(set(args.encoder or ENCODER_SPECS)) != 1:
-        parser.error("--model-name requires exactly one --encoder")
+    if (args.model_name or args.revision) and len(set(args.encoder or ENCODER_SPECS)) != 1:
+        parser.error("--model-name and --revision require exactly one --encoder")
     if args.legacy_cache_dir and not args.migrate_only:
         parser.error("--legacy-cache-dir requires --migrate-only")
+    if args.check_crc and not args.check:
+        parser.error("--check-crc requires --check")
     return args
 
 
@@ -367,12 +429,8 @@ def main():
         config = YAML(typ="safe", pure=True).load(stream)
     encoders = tuple(dict.fromkeys(args.encoder or ENCODER_SPECS))
     splits = tuple(dict.fromkeys(args.split or SPLITS))
-    if not args.migrate_only and config["audio_args"].get("random_crop", False):
+    if not (args.check or args.migrate_only) and config["audio_args"].get("random_crop", False):
         raise ValueError("Set audio_args.random_crop: false for reusable offline features.")
-    if "beats" in encoders and not (
-        args.beats_checkpoint or config["audio_encoder_args"].get("checkpoint_path")
-    ):
-        raise ValueError("BEATs needs --beats-checkpoint or audio_encoder_args.checkpoint_path.")
     store = OfflineFeatureStore(args.legacy_cache_dir or args.cache_dir)
     consolidated = ConsolidatedFeatureStore(args.cache_dir)
     runtimes = {}
@@ -381,7 +439,8 @@ def main():
         for split in splits:
             errors += run_job(config, encoder_name, split, args, store, consolidated, runtimes)
     if errors:
-        raise SystemExit(f"Feature extraction finished with {errors} failed audio files.")
+        action = "Cache check" if args.check else "Feature extraction"
+        raise SystemExit(f"{action} finished with {errors} failure(s).")
 
 
 if __name__ == "__main__":

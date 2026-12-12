@@ -15,6 +15,7 @@ import numpy as np
 
 from tools.setup_caption_evaluation import (
     CORENLP_JARS, SETUP_COMMAND, bundled_java, coco_package, evaluation_home,
+    is_bundled_java_version, java_version, matches_digest, wheel_caption_assets,
 )
 
 
@@ -27,8 +28,8 @@ class EvaluationResources:
     spice: Path
 
 
-@lru_cache(maxsize=1)
-def verify_evaluation_environment():
+@lru_cache(maxsize=2)
+def verify_evaluation_environment(*, system_java=False):
     """Fail before training if a full scoring run cannot find its dependencies."""
     try:
         from pycocoevalcap.bleu.bleu import Bleu
@@ -42,32 +43,34 @@ def verify_evaluation_environment():
 
     home = evaluation_home()
     explicit_java = os.environ.get("ASE_SDA_JAVA") or os.environ.get("SPICE_JAVA")
+    bundled = False
     try:
         if explicit_java:
             java = shutil.which(explicit_java)
-        elif bundled_java(home).is_file():
+        elif not system_java and bundled_java(home).is_file():
             java = str(bundled_java(home))
+            bundled = True
         else:
             java = shutil.which("java")
     except OSError as error:
-        raise RuntimeError(f"Cannot access the Java runtime: {error}") from error
+        raise RuntimeError(
+            f"Cannot access the Java runtime: {error}. Check permissions or set ASE_SDA_JAVA "
+            "to the Java 11 executable."
+        ) from error
     if not java:
         raise RuntimeError(
-            f"Java 8–14 was not found for caption scoring. Run {SETUP_COMMAND} "
+            f"Java 8-14 was not found for caption scoring. Run {SETUP_COMMAND} "
             "or set ASE_SDA_JAVA to the Java 11 executable."
         )
     java = str(Path(java).resolve())
-    try:
-        version = subprocess.run(
-            [java, "-version"], capture_output=True, text=True, check=True, timeout=15
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f"Cannot run Java at {java}. Run {SETUP_COMMAND}.") from error
-    major = re.search(r'version\s+"(?:1\.)?(\d+)', version.stderr + version.stdout)
+    version = java_version(java)
+    if bundled and not is_bundled_java_version(version):
+        raise RuntimeError(f"Unexpected bundled Java build at {java}. Run {SETUP_COMMAND} to repair it.")
+    major = re.search(r'version\s+"(?:1\.)?(\d+)', version)
     if major is None or not 8 <= int(major.group(1)) <= 14:
         raise RuntimeError(
-            f"SPICE needs Java 8–14 for Nashorn, but {java} reports "
-            f"{(version.stderr or version.stdout).splitlines()[:1]}. "
+            f"SPICE needs Java 8-14 for Nashorn, but {java} reports "
+            f"{version.splitlines()[:1]}. "
             f"Run {SETUP_COMMAND} or select Java 11 with ASE_SDA_JAVA."
         )
 
@@ -80,13 +83,24 @@ def verify_evaluation_environment():
         paraphrase_table=coco / "meteor" / "data" / "paraphrase-en.gz",
         spice=spice,
     )
-    needed = [resources.tokenizer, resources.meteor, resources.paraphrase_table, spice]
-    needed.extend(spice.parent / "lib" / jar.name for jar in (coco / "spice" / "lib").glob("*.jar"))
-    needed.extend(spice.parent / "lib" / jar for jar in CORENLP_JARS)
-    missing = [str(path) for path in needed if not path.is_file()]
-    if missing:
+    needed = {
+        (home if relative.startswith("spice/") else coco) / relative: (checksum, "sha256")
+        for relative, checksum in wheel_caption_assets().items()
+    }
+    needed.update({
+        spice.parent / "lib" / jar: (checksum, "sha1")
+        for jar, checksum in CORENLP_JARS.items()
+    })
+    problems = []
+    for path, (checksum, algorithm) in needed.items():
+        if not path.is_file():
+            problems.append(f"missing: {path}")
+        elif not matches_digest(path, checksum, algorithm):
+            problems.append(f"checksum mismatch: {path}")
+    if problems:
         raise RuntimeError(
-            f"Missing caption scoring resources: {', '.join(missing)}. Run {SETUP_COMMAND}."
+            f"Invalid caption scoring resources: {'; '.join(problems)}. Run {SETUP_COMMAND}. "
+            "If a wheel file is affected, run uv sync --locked --reinstall-package pycocoevalcap."
         )
     return resources
 

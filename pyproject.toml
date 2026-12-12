@@ -54,6 +54,17 @@ venv-snapshot = [
 [tool.uv]
 package = false
 default-groups = ["venv-snapshot"]
+# Resolve one lock for the two CPython/CUDA wheel targets we support.
+environments = [
+    "implementation_name == 'cpython' and sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "implementation_name == 'cpython' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+required-environments = [
+    "implementation_name == 'cpython' and sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "implementation_name == 'cpython' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+# The legacy warmup-scheduler pin ships a pure-Python sdist only.
+build-constraint-dependencies = ["setuptools==78.1.0"]
 # Preserve the transitive versions in the existing Python 3.12 .venv.
 constraint-dependencies = [
     "aiohappyeyeballs==2.7.1",

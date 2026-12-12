@@ -47,37 +47,68 @@ limitation shared by online extraction and the saved offline features.
 
 ## Preflight before full extraction
 
-Install the dependencies in [SETUP.md](./SETUP.md) and provide real checkpoint assets. BEATs additionally requires the official `microsoft/unilm/beats` code on `PYTHONPATH` and an official **pretrained**, not classifier-finetuned, checkpoint. The repository does not include audio model weights, the BEATs checkpoint, or audio WAV files. Check each real adapter's token shape and padding before starting a large job:
+Install the dependencies in [SETUP.md](./SETUP.md), then acquire and check the
+default resources. Model files, BEATs source, and audio WAVs are not tracked in Git.
 
 ```bash
-python -m unittest discover -s tests
-python -m tools.check_audio_encoders --encoder clap
-python -m tools.check_audio_encoders --encoder dasheng
-PYTHONPATH=/path/to/unilm/beats:$PYTHONPATH python -m tools.check_audio_encoders --encoder beats --beats-checkpoint /path/to/BEATs_iter3.pt
+uv run --locked -m tools.setup_audio_encoders
+uv run --locked -m tools.setup_audio_encoders --check
+uv run --locked -m tools.check_audio_encoders --encoder clap
+uv run --locked -m tools.check_audio_encoders --encoder dasheng
+uv run --locked -m tools.check_audio_encoders --encoder beats
 ```
+
+These final three commands check shapes and padding with synthetic audio.
+Both setup and model initialization use the pinned, checksum-verified local
+files; valid files are reused and missing files are downloaded automatically.
+Setup can select one or more encoders with repeated `--encoder`.
+
+| Encoder | Pinned model and local resources | Required Python packages |
+| --- | --- | --- |
+| CLAP | [`laion/clap-htsat-unfused` at `8fa0f1c6…`](https://huggingface.co/laion/clap-htsat-unfused/tree/8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a): config, feature-extractor config, and `pytorch_model.bin` under `pretrained_models/hf_cache/models--laion--clap-htsat-unfused/snapshots/<revision>/`. No text tokenizer or external LAION code is needed for audio extraction. | Transformers, PyTorch, NumPy |
+| Dasheng | [`mispeech/dasheng-base` at `e0b0a278…`](https://huggingface.co/mispeech/dasheng-base/tree/e0b0a27818689e59010bdd7739475e33090dff11): config, feature-extractor config, three upstream Python implementation files, and `model.safetensors` under `pretrained_models/dasheng-base/`. Transformers imports that verified Python code for this model. | Transformers, PyTorch, TorchAudio, NumPy, einops, safetensors |
+| BEATs | [Microsoft UniLM BEATs](https://github.com/microsoft/unilm/tree/master/beats): verified `BEATs.py`, `backbone.py`, and `modules.py` under `pretrained_models/unilm/beats/`; pretrained `pretrained_models/BEATs_iter3_plus_AS2M.pt` (not the classifier checkpoint). Its architecture config is inside the checkpoint. There is no extra frontend download or `PYTHONPATH` setting. | PyTorch, TorchAudio, NumPy |
+
+The SHA-256s, exact paths, and acquisition URLs are in
+[the encoder manifest](./models/pretrained_resources.py). BEATs source is
+pinned by file contents: a change to the upstream source URL cannot silently
+change the imported model. If direct access is blocked, obtain the exact
+listed files from their publishers, place them at the manifest paths, and run
+`uv run --no-sync -m tools.setup_audio_encoders --check` before use. Use YAML `model_name` and
+`revision` for a trusted alternative HF model, or `checkpoint_path` and
+optionally `checkpoint_sha256` for a different official pretrained BEATs
+checkpoint. The default `revision: null` selects the built-in pin for the
+built-in Hub IDs; for third-party overrides, specify an immutable revision.
 
 Next, extract a few **real** files from each split and inspect the reported token counts, dimensions, errors, and records. `--verify-samples` checks exact equality at the chosen storage dtype after extraction and before publishing the consolidated archive:
 
 ```bash
-python -m tools.cache_audio_features --encoder clap --split development --split validation --split evaluation --limit 2 --verify-samples 2 --cache-dir outputs/feature-preflight
-python -m tools.cache_audio_features --encoder dasheng --split development --split validation --split evaluation --limit 2 --verify-samples 2 --cache-dir outputs/feature-preflight
-PYTHONPATH=/path/to/unilm/beats:$PYTHONPATH python -m tools.cache_audio_features --encoder beats --split development --split validation --split evaluation --limit 2 --verify-samples 2 --beats-checkpoint /path/to/BEATs_iter3.pt --cache-dir outputs/feature-preflight
+uv run --locked -m tools.cache_audio_features --cache-dir outputs/feature-preflight --limit 2
+uv run --locked -m tools.cache_audio_features --cache-dir outputs/feature-preflight --limit 2 --check
 ```
 
 These are checkpoint-specific preflights; fake-backbone unit tests alone cannot establish real pretrained output geometry. A loaded FP32 record should match `AudioEncoderModel.extract_raw` for the same audio, preprocessing, and weights. The built-in `--verify-samples` checks this extraction-to-cache-read round trip. FP16/BF16 storage introduces expected quantization differences.
 
 ## Populate the reusable cache
 
-The command below visits all three encoders and all three Clotho splits by default. `--encoder` and `--split` may each be repeated to select smaller jobs. Provide the BEATs checkpoint either on the command line or in the configuration:
+The command below visits all three encoders and all three Clotho splits by
+default. `--encoder` and `--split` may each be repeated to select smaller jobs.
 
 ```bash
-PYTHONPATH=/path/to/unilm/beats:$PYTHONPATH python -m tools.cache_audio_features --cache-dir outputs/audio_features --beats-checkpoint /path/to/BEATs_iter3.pt --device cuda --batch-size 8 --num-workers 4 --storage-dtype fp32
+uv run --locked -m tools.cache_audio_features --cache-dir outputs/audio_features
+uv run --locked -m tools.cache_audio_features --cache-dir outputs/audio_features --check
 ```
+
+Check mode reads the caption CSVs and cache metadata only, not the model or
+original WAVs. It checks coverage, extraction identity, and the requested
+precision (pass the same `--storage-dtype` used at extraction). Add
+`--check-crc` to read every archive byte and validate the archive members.
 
 Training reads only `<cache-dir>/<encoder>/<development|validation|evaluation>.pt`.
 Each archive includes a contiguous token tensor, Boolean validity mask,
 `int64` offsets of length `num_audio + 1`, ordered audio IDs, and extraction
-metadata (including original window geometry). A clip's five captions share
+metadata (including pinned model or checkpoint identity, frontend settings and
+versions, original window geometry, and feature precision). A clip's five captions share
 one record. `fp32` is the default storage precision; `fp16` and `bf16` are
 available. Feature dtype must be consistent within a split.
 
@@ -98,18 +129,22 @@ python -m tools.cache_audio_features --cache-dir outputs/audio_features --migrat
 ```
 
 Use `--legacy-cache-dir` when the source cache and destination differ. Pass the
-same extraction settings, including `--model-name` or `--beats-checkpoint`
-if used. A partial `--limit` run is for smoke testing in a separate cache root;
+same extraction settings, including `--model-name`, `--revision`, or
+`--beats-checkpoint` if used. A partial `--limit` run is for smoke testing in a separate cache root;
 normal offline loaders require a record for every requested clip.
 
-Lookup uses the configured path without probing the source; the original
-resolved path, size, and modification time are preserved as provenance.
-Offline loading checks the same extraction configuration identity without
-loading the backbone. It cannot detect WAV or BEATs checkpoint changes after
-extraction; use `--overwrite` after changing inputs or weights, and prefer
-immutable Hugging Face revisions. Migration additionally recognizes the older
-identity that included checkpoint size and modification time, but only if the
-original settings and (for BEATs) the original checkpoint statistics match.
+Lookup uses the configured absolute WAV path without probing the source. Keep
+the same configured WAV paths for extraction and offline use, even if audio files
+were removed; reconstruct caches locally when moving to a differently located
+checkout. The original path, size, and modification time remain as provenance.
+Offline loading does not inspect the WAV or checkpoint bytes and cannot detect
+replaced input files. Use `--overwrite` after changing inputs, and include
+`checkpoint_sha256` for custom BEATs weights. Previous unpinned default
+CLAP/Dasheng caches cannot be authenticated as the pinned models: re-extract
+those caches rather than relabeling them. An existing cache made with an
+explicit model override or BEATs checkpoint path keeps its old identity if the
+same settings are used. Migration also recognizes older explicit paths hashed
+with checkpoint size and modification time when those original statistics match.
 
 ## Train and validate from cached features
 
@@ -126,10 +161,10 @@ mmap or preload with `--num-workers 0`. If native mapping is unavailable, use
 ```bash
 python lightningTrain.py --mode train --encoder clap --feature-mode offline --offline-cache-root outputs/audio_features --smoke
 python lightningTrain.py --mode train --encoder dasheng --feature-mode offline --offline-cache-root outputs/audio_features --smoke
-python lightningTrain.py --mode train --encoder beats --beats-checkpoint /path/to/BEATs_iter3.pt --feature-mode offline --offline-cache-root outputs/audio_features --smoke
+python lightningTrain.py --mode train --encoder beats --feature-mode offline --offline-cache-root outputs/audio_features --smoke
 ```
 
-In offline mode, `--smoke` selects two cached audio files per train/validation split and runs one training batch plus one validation batch, including caption generation. It skips full SPIDEr scoring and final evaluation; a smoke checkpoint is not a validation-selected best model. Run all three on actual data and checkpoints before a full experiment; remove `--smoke` for full training. `--mode validate` requires `--checkpoint` or `--init-weights`; `--mode evaluate` requires a validation-selected `--checkpoint`. `audio_encoder_args.freeze: false` cannot use offline mode, because backbone fine-tuning needs live forwards. `token_encoder_args.max_position_embeddings` still limits the BART-style semantic encoder; an overlong sequence raises an error rather than discarding tokens.
+In offline mode, `--smoke` selects two cached audio files per train/validation split and runs one training batch plus one validation batch, including caption generation. It skips full SPIDEr scoring and final evaluation; a smoke checkpoint is not a validation-selected best model. Remove `--smoke` for full training. `--mode validate` requires `--checkpoint`; `--mode evaluate` requires a validation-selected `--checkpoint`. `audio_encoder_args.freeze: false` cannot use offline mode, because backbone fine-tuning needs live forwards. `token_encoder_args.max_position_embeddings` still limits the BART-style semantic encoder; an overlong sequence raises an error rather than discarding tokens.
 
 The previous fixed 94-token interface is not used. CLAP's saved native patch-token layout is unfolded only for caching; the caption model retains its historical frequency-folded trainable projection. `--init-weights` warm-starts only compatible non-encoder tensors; use a same-architecture checkpoint to resume a full run.
 

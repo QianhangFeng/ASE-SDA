@@ -6,6 +6,11 @@ __pycache__/
 *.pyc
 *.out
 .venv/
+.uv-cache/
+# Resumable Clotho setup and extraction state
+/data/clotho/*.part
+/data/clotho/*.lock
+/data/clotho/.clotho-*
 # scratch files from eval_metrics.py (left behind when scoring crashes)
 tmp/
 

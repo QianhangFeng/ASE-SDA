@@ -23,20 +23,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoder", required=True, choices=tuple(ENCODER_SPECS))
     parser.add_argument("--model-name")
+    parser.add_argument("--revision")
     parser.add_argument("--beats-checkpoint")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--duration-seconds", type=float, default=1.0)
     args = parser.parse_args()
     if args.duration_seconds <= 0:
         parser.error("--duration-seconds must be positive")
-    if args.encoder == "beats" and not args.beats_checkpoint:
-        parser.error("--beats-checkpoint is required for BEATs")
 
     torch.manual_seed(17)
     sample_rate = ENCODER_SPECS[args.encoder]["sample_rate"]
     encoder_args = {
         "model_arch": args.encoder,
         "model_name": args.model_name or ENCODER_SPECS[args.encoder]["model_name"],
+        "revision": args.revision,
         "checkpoint_path": args.beats_checkpoint,
         "freeze": True,
         "cache_dir": None,

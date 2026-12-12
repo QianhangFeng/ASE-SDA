@@ -2,7 +2,8 @@
 
 from transformers import PretrainedConfig
 
-from models.encoder_specs import encoder_spec
+from models.encoder_specs import encoder_spec, resolve_encoder_model
+from models.pretrained_resources import checkpoint_checksum
 
 
 class AudioEncoderConfig(PretrainedConfig):
@@ -21,6 +22,7 @@ class AudioEncoderConfig(PretrainedConfig):
         beats_window_seconds=None,
         audio_args=None,
         hidden_size=768,
+        checkpoint_sha256=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -38,11 +40,11 @@ class AudioEncoderConfig(PretrainedConfig):
             raise ValueError("beats_window_seconds must be positive.")
 
         self.model_arch = model_arch
-        self.model_name = model_name or spec["model_name"]
+        self.model_name, self.revision = resolve_encoder_model(model_arch, model_name, revision)
         self.pretrained = pretrained
         self.freeze = freeze
         self.checkpoint_path = checkpoint_path
-        self.revision = revision
+        self.checkpoint_sha256 = checkpoint_checksum(checkpoint_sha256)
         self.cache_dir = cache_dir if freeze and not (audio_args or {}).get("random_crop", False) else None
         self.backbone_batch_size = backbone_batch_size
         self.beats_window_seconds = beats_window_seconds

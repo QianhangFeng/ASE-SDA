@@ -8,7 +8,8 @@ import torchaudio
 import transformers
 from torch.nn import functional as F
 
-from models.encoder_specs import encoder_spec
+from models.encoder_specs import resolve_encoder_model
+from models.pretrained_resources import hub_model_input
 
 
 class AudioPreprocessor:
@@ -16,8 +17,9 @@ class AudioPreprocessor:
         args = config["audio_encoder_args"]
         self.arch = args["model_arch"]
         self.sample_rate = config["audio_args"]["sr"]
-        self.model_name = args.get("model_name") or encoder_spec(self.arch)["model_name"]
-        self.revision = args.get("revision")
+        self.model_name, self.revision = resolve_encoder_model(
+            self.arch, args.get("model_name"), args.get("revision"),
+        )
         self.beats_window_seconds = args.get("beats_window_seconds")
         self.extractor = None
         self.window_size = None
@@ -25,21 +27,17 @@ class AudioPreprocessor:
         if self.arch == "clap":
             from transformers import ClapFeatureExtractor
 
-            self.extractor = ClapFeatureExtractor.from_pretrained(
-                self.model_name, revision=self.revision
-            )
+            source, kwargs = hub_model_input(self.arch, self.model_name, self.revision)
+            self.extractor = ClapFeatureExtractor.from_pretrained(source, **kwargs)
             if self.extractor.sampling_rate != self.sample_rate:
                 raise ValueError("CLAP feature extractor sample rate does not match the audio data.")
             self.window_size = int(self.extractor.nb_max_samples)
         elif self.arch == "dasheng":
             from transformers import AutoConfig, AutoFeatureExtractor
 
-            self.extractor = AutoFeatureExtractor.from_pretrained(
-                self.model_name, revision=self.revision, trust_remote_code=True
-            )
-            model_config = AutoConfig.from_pretrained(
-                self.model_name, revision=self.revision, trust_remote_code=True
-            )
+            source, kwargs = hub_model_input(self.arch, self.model_name, self.revision)
+            self.extractor = AutoFeatureExtractor.from_pretrained(source, trust_remote_code=True, **kwargs)
+            model_config = AutoConfig.from_pretrained(source, trust_remote_code=True, **kwargs)
             if self.extractor.sampling_rate != self.sample_rate:
                 raise ValueError("Dasheng feature extractor sample rate does not match the audio data.")
             self.window_size = int(model_config.encoder_kwargs["target_length"])
@@ -64,9 +62,8 @@ class AudioPreprocessor:
             "transformers_version": transformers.__version__,
             "torchaudio_version": torchaudio.__version__,
         }
-        self.fingerprint = hashlib.sha256(
-            json.dumps(settings, sort_keys=True, default=str).encode()
-        ).hexdigest()
+        self.recipe = json.dumps(settings, sort_keys=True, default=str)
+        self.fingerprint = hashlib.sha256(self.recipe.encode()).hexdigest()
 
     def prepare(self, waveform):
         """Return ordered model inputs and each window's unpadded sample/frame count."""

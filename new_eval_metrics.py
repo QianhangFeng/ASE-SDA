@@ -22,7 +22,7 @@ def new_evaluate_metrics(
     except ImportError as error:
         raise RuntimeError(
             "FENSE is an optional research extension; use eval_metrics.evaluate_metrics "
-            "for the supported COCO metrics, or install FENSE separately."
+            "for the supported COCO metrics, or see SETUP.md for the optional FENSE source."
         ) from error
 
     predictions = check_and_read_csv(prediction_file)
@@ -36,9 +36,10 @@ def new_evaluate_metrics(
         filename = row["file_name"]
         caption_references = [references_by_file[filename][f"caption_{i}"]
                               for i in range(1, nb_reference_captions + 1)]
-        score, has_error, _, _ = evaluator.sentence_score(
+        score, error_probability, _ = evaluator.sentence_score(
             row["caption_predicted"], caption_references, return_error_prob=True,
         )
+        has_error = error_probability > evaluator.error_threshold
         fense_scores.append(float(score))
         spider = metrics["spider"]["scores"][filename]
         penalized[filename] = spider - 0.9 * has_error * spider

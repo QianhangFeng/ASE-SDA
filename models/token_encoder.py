@@ -4,6 +4,8 @@ from torch import nn
 from transformers import BartConfig
 from transformers.models.bart.modeling_bart import BartEncoder
 
+from models.bart_resources import bart_source
+
 
 class Projection(nn.Module):
     def __init__(self, input_size, output_size, dropout_rate=0.5):
@@ -23,7 +25,8 @@ class TokenEncoder(nn.Module):
     def __init__(self, config):
         super().__init__()
         hidden_size = config["token_encoder_args"]["hidden_size"]
-        bart_config = BartConfig.from_pretrained(config["text_decoder_args"]["name"])
+        source, options = bart_source(config["text_decoder_args"], config_only=True)
+        bart_config = BartConfig.from_pretrained(source, **options)
         bart_config.d_model = hidden_size
         bart_config.max_position_embeddings = config["token_encoder_args"].get(
             "max_position_embeddings", 8192

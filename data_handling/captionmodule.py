@@ -12,7 +12,7 @@ from pathlib import Path
 from models.consolidated_features import ConsolidatedFeatureStore
 from models.encoder_specs import resolve_audio_args
 from models.feature_cache import OfflineFeatureStore
-from data_handling.data_paths import resolve_clotho_paths
+from data_handling.data_paths import PROJECT_ROOT, resolve_clotho_paths
 
 class Data_iter(pl.LightningDataModule):
     def __init__(self, config: dict):
@@ -104,6 +104,12 @@ class Data_iter(pl.LightningDataModule):
 add_ac = False
 add_wc = False
 
+
+def _project_path(value: str | Path) -> Path:
+    # Normalize without resolving the WAV on disk; offline data need not contain it.
+    return Path(os.path.normpath(PROJECT_ROOT / Path(value).expanduser()))
+
+
 class Total_dataset(Dataset):
     def __init__(self, config: dict, fn_train: bool = False):
         super(Total_dataset, self).__init__()
@@ -125,19 +131,18 @@ class Total_dataset(Dataset):
         self.captions = []
         self.cache_splits = []
 
-        self.blacklist = set()
         blacklist_path = config["data_args"].get("blacklist_path")
         if blacklist_path is None:
-            blacklist_path = Path(__file__).resolve().parents[1] / "settings" / "blacklist.json"
-        with open(blacklist_path, 'r') as file:
-            self.blacklist = set(json.load(file))
+            blacklist_path = "settings/blacklist.json"
+        with _project_path(blacklist_path).open(encoding="utf-8") as file:
+            self.blacklist = {_project_path(entry) for entry in json.load(file)}
         
         count = 0
         for dataset in self.train_dataset_list:
             wavpaths = dataset.wav_paths
             captions = dataset.captions
             for wavpath, caption in zip(wavpaths, captions):
-                if wavpath in self.blacklist:
+                if _project_path(wavpath) in self.blacklist:
                     count += 1
                     continue
                 self.wav_paths.append(wavpath)

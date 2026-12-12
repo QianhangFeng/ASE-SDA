@@ -59,7 +59,9 @@ def parse_args():
                         help="Diagnostic training only: no best checkpoint or final evaluation")
     parser.add_argument("--exp-name", help="Descriptive experiment label (not an output path)")
     parser.add_argument("--encoder-model", help="Hugging Face model id or local model directory")
+    parser.add_argument("--encoder-revision", help="Immutable revision for a Hugging Face encoder")
     parser.add_argument("--beats-checkpoint", help="Official BEATs pre-trained .pt checkpoint")
+    parser.add_argument("--beats-checkpoint-sha256", help="Expected SHA-256 of the BEATs checkpoint")
     parser.add_argument("--feature-mode", choices=("online", "offline"),
                         help="Run the audio encoder or read offline raw feature cache")
     parser.add_argument("--offline-cache-root", help="Root containing encoder/split caches")
@@ -111,13 +113,22 @@ def resolve_config(args, config_path):
         training["limit_val_batches"] = args.limit_val_batches
 
     encoder_args = config["audio_encoder_args"]
-    if args.encoder:
+    if args.encoder and args.encoder != encoder_args["model_arch"]:
         encoder_args["model_arch"] = args.encoder
         encoder_args["model_name"] = encoder_spec(args.encoder)["model_name"]
+        encoder_args["revision"] = None
     if args.encoder_model:
+        if args.encoder_model != encoder_args.get("model_name"):
+            encoder_args["revision"] = None
         encoder_args["model_name"] = args.encoder_model
+    if args.encoder_revision:
+        encoder_args["revision"] = args.encoder_revision
     if args.beats_checkpoint:
+        if args.beats_checkpoint != encoder_args.get("checkpoint_path"):
+            encoder_args["checkpoint_sha256"] = None
         encoder_args["checkpoint_path"] = args.beats_checkpoint
+    if args.beats_checkpoint_sha256:
+        encoder_args["checkpoint_sha256"] = args.beats_checkpoint_sha256
     if args.feature_mode:
         encoder_args["feature_mode"] = args.feature_mode
     if args.offline_cache_root:
@@ -130,7 +141,10 @@ def resolve_config(args, config_path):
     encoder_args.setdefault("offline_loading", "mmap")
     config["audio_args"] = resolve_clotho_paths(resolve_audio_args(config), PROJECT_ROOT)
     if encoder_args.get("offline_cache_root"):
-        encoder_args["offline_cache_root"] = str(Path(encoder_args["offline_cache_root"]).expanduser().resolve())
+        root = Path(encoder_args["offline_cache_root"]).expanduser()
+        if not args.offline_cache_root:
+            root = PROJECT_ROOT / root
+        encoder_args["offline_cache_root"] = str(root.resolve())
     if args.smoke:
         config["exp_name"] = f"{config['exp_name']}_smoke"
         # A one-epoch smoke run cannot contain a multi-epoch warmup.

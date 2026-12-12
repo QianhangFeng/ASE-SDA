@@ -10,7 +10,14 @@ from pathlib import Path
 
 import torch
 
-from models.encoder_specs import encoder_spec, resolve_audio_args
+from models.encoder_specs import resolve_audio_args, resolve_encoder_model
+from models.pretrained_resources import (
+    BEATS_CHECKPOINT,
+    BEATS_SOURCE_ARTIFACTS,
+    ENCODER_ARTIFACTS,
+    checkpoint_checksum,
+    is_managed_hub_model,
+)
 
 
 class FeatureCache:
@@ -81,8 +88,8 @@ class OfflineFeatureStore:
         self.root = Path(root).expanduser()
 
     @staticmethod
-    def identity_from_config(config, *, legacy_checkpoint_stats=False):
-        """Compute the lightweight extraction contract without loading a backbone."""
+    def extraction_settings(config, *, legacy_checkpoint_stats=False):
+        """Describe the extraction contract without accessing model or audio files."""
         args = config["audio_encoder_args"]
         audio = resolve_audio_args(config)
         arch = args["model_arch"]
@@ -90,11 +97,12 @@ class OfflineFeatureStore:
             Path(args["checkpoint_path"]).expanduser().resolve()
             if arch == "beats" and args.get("checkpoint_path") else None
         )
+        model_name, revision = resolve_encoder_model(arch, args.get("model_name"), args.get("revision"))
         settings = {
             "schema": OfflineFeatureStore.schema_version,
             "arch": arch,
-            "model_name": args.get("model_name") or encoder_spec(arch)["model_name"],
-            "revision": args.get("revision"),
+            "model_name": model_name,
+            "revision": revision,
             "checkpoint_path": str(checkpoint) if checkpoint else None,
             "beats_window_seconds": args.get("beats_window_seconds"),
             "sample_rate": audio["sr"],
@@ -102,6 +110,21 @@ class OfflineFeatureStore:
             "mono": audio.get("mono", True),
             "frontend_contract": "audio-preprocessing-v1",
         }
+        if arch == "beats":
+            sha256 = checkpoint_checksum(args.get("checkpoint_sha256"))
+            if checkpoint is None:
+                if sha256 is not None and sha256 != BEATS_CHECKPOINT.sha256:
+                    raise ValueError("A non-default BEATs SHA-256 requires an explicit checkpoint_path.")
+                settings["artifacts_sha256"] = {
+                    entry.path.name: entry.sha256
+                    for entry in (*BEATS_SOURCE_ARTIFACTS, BEATS_CHECKPOINT)
+                }
+            elif sha256 is not None:
+                settings["checkpoint_sha256"] = sha256
+        elif is_managed_hub_model(arch, model_name, revision):
+            settings["artifacts_sha256"] = {
+                entry.path.name: entry.sha256 for entry in ENCODER_ARTIFACTS[arch]
+            }
         if legacy_checkpoint_stats:
             # Old extraction records hashed these values. Only migration uses
             # them; ordinary offline training never probes the checkpoint.
@@ -110,6 +133,13 @@ class OfflineFeatureStore:
             settings["checkpoint_mtime_ns"] = (
                 checkpoint_stat.st_mtime_ns if checkpoint_stat else None
             )
+        return settings
+
+    @staticmethod
+    def identity_from_config(config, *, legacy_checkpoint_stats=False):
+        settings = OfflineFeatureStore.extraction_settings(
+            config, legacy_checkpoint_stats=legacy_checkpoint_stats,
+        )
         return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
     @staticmethod
