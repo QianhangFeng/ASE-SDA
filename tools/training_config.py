@@ -109,7 +109,8 @@ def validate_fit_config(config, *, fitting):
     warmup = scheduler["warmup"]
     if (fitting and scheduler["interval"] == "epoch" and warmup["enabled"]
             and warmup["duration"] >= training["epochs"]):
-        raise ValueError("optim_args.scheduler.warmup.duration must be less than training.epochs.")
+        raise ValueError("optim_args.scheduler.warmup.duration must be less than training.epochs. "
+                         "For a short run, reduce the warmup duration or pass --no-warmup.")
     min_lr = scheduler.get("min_lr", 0)
     if fitting and min_lr > min(optimizer_group_lrs(config).values()):
         raise ValueError("optim_args.scheduler.min_lr cannot exceed any optimizer group's base LR.")

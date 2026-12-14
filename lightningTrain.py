@@ -50,6 +50,8 @@ def parse_args():
     parser.add_argument("--mode", choices=("train", "validate", "evaluate"), default="train")
     parser.add_argument("--encoder", choices=tuple(ENCODER_SPECS))
     parser.add_argument("--epochs", type=int, help="Number of training epochs (overrides config)")
+    parser.add_argument("--no-warmup", action="store_true",
+                        help="Disable scheduler warmup, for example for a 1-epoch scored run")
     parser.add_argument("--batch-size", type=int, help="Training batch size (overrides config)")
     parser.add_argument("--num-workers", type=int, help="DataLoader workers (overrides config)")
     parser.add_argument("--limit-train-batches", type=int,
@@ -77,9 +79,9 @@ def parse_args():
         parser.error("--checkpoint and --init-weights cannot be combined")
     if args.mode != "train" and not args.checkpoint:
         parser.error("standalone validation and evaluation require --checkpoint")
-    if args.mode != "train" and (args.epochs is not None or args.skip_validation or args.smoke
+    if args.mode != "train" and (args.epochs is not None or args.no_warmup or args.skip_validation or args.smoke
                                  or args.limit_train_batches is not None):
-        parser.error("--epochs, --skip-validation, --smoke and --limit-train-batches require --mode train")
+        parser.error("--epochs, --no-warmup, --skip-validation, --smoke and --limit-train-batches require --mode train")
     if args.epochs is not None and args.epochs <= 0:
         parser.error("--epochs must be positive")
     if args.batch_size is not None and args.batch_size <= 0:
@@ -157,10 +159,10 @@ def resolve_config(args, config_path, *, recorded=False):
         if not args.offline_cache_root:
             root = PROJECT_ROOT / root
         encoder_args["offline_cache_root"] = str(root.resolve())
+    if args.no_warmup or args.smoke:
+        config["optim_args"]["scheduler"]["warmup"]["enabled"] = False
     if args.smoke:
         config["exp_name"] = f"{config['exp_name']}_smoke"
-        # A one-epoch smoke run cannot contain a multi-epoch warmup.
-        config["optim_args"]["scheduler"]["warmup"]["enabled"] = False
         training.update(
             epochs=1, limit_train_batches=20, limit_val_batches=2,
             smoke_test=True,
@@ -276,12 +278,16 @@ def fit_experiment(model, data, train_loader, val_loader, experiment, run_dir,
                          max_epochs=training["epochs"], callbacks=callbacks)
     trainer.fit(model, train_dataloaders=train_loader, val_dataloaders=val_loader,
                 ckpt_path=str(checkpoint) if checkpoint else None)
+    print(f"Training metrics: {Path(trainer.logger.log_dir) / 'metrics.csv'}")
     if not score_captions:
+        if model_checkpoint.last_model_path:
+            print(f"Last checkpoint: {model_checkpoint.last_model_path}")
         return
     if not model_checkpoint.best_model_path:
         raise RuntimeError("Validation selected no best checkpoint; final evaluation cannot run.")
     best_path = Path(model_checkpoint.best_model_path).resolve()
     experiment.record_selection(best_path, model_checkpoint.best_model_score)
+    print(f"Best checkpoint (validation SPIDEr {float(model_checkpoint.best_model_score):.4f}): {best_path}")
     evaluation_id, evaluation_dir = experiment.new_run("evaluation")
     evaluation_config = {**config, "run": {"id": evaluation_id, "mode": "evaluate"}}
     experiment.record_run(evaluation_dir, evaluation_config, "evaluate", best_path, args,
@@ -290,6 +296,7 @@ def fit_experiment(model, data, train_loader, val_loader, experiment, run_dir,
     pl.Trainer(**trainer_options(training, evaluation_dir), enable_checkpointing=False).test(
         model, dataloaders=data.test_dataloader(), ckpt_path=str(best_path),
     )
+    print(f"Evaluation metrics and captions: {evaluation_dir / 'csv'}")
 
 
 def main():

@@ -273,7 +273,7 @@ class BartCaptionModel(pl.LightningModule):
         if self._trainer is not None:
             batch_size = len(captions)
             self.log("train_loss_step", loss, on_step=True, on_epoch=False,
-                     batch_size=batch_size)
+                     batch_size=batch_size, prog_bar=True)
             self.log("train_loss_epoch", loss, on_step=False, on_epoch=True,
                      batch_size=batch_size)
             self.log("global_step", float(self.global_step), on_step=True,
@@ -305,7 +305,7 @@ class BartCaptionModel(pl.LightningModule):
                          for captions in gt_captions]
         loss = self.forward_decoder(loss_captions, context, attention_mask)
         self.log(f"{stage}_loss", loss, on_step=False, on_epoch=True,
-                 batch_size=len(names), sync_dist=True)
+                 batch_size=len(names), sync_dist=True, prog_bar=stage == "val")
         pred_captions = []
         encoder_context = context, attention_mask
         
@@ -376,7 +376,8 @@ class BartCaptionModel(pl.LightningModule):
             self.log("eval_selected_beam_size", self.selected_beam_size, sync_dist=True)
 
         for name, result in metrics[selected_index].items():
-            self.log(f"{stage}_{name}", value=result["score"], sync_dist=True)
+            self.log(f"{stage}_{name}", value=result["score"], sync_dist=True,
+                     prog_bar=stage == "val" and name == "spider")
         self.save_captions(captions_preds, captions_gt, spiders,
                            beam_sizes=beam_sizes, stage=stage)
 

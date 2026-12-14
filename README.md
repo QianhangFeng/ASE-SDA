@@ -46,6 +46,20 @@ uv run --no-sync lightningTrain.py --mode train --feature-mode offline --exp-nam
 
 Each run uses one encoder (Dasheng in the default YAML; add `--encoder clap` or `--encoder beats` to use another). Training optimizes on **development**. It selects the decoding beam and best checkpoint by SPIDEr on **validation**, then automatically evaluates that checkpoint and beam on the held-out **evaluation** split.
 
+The training progress bar shows loss and validation SPIDEr. At the end, the terminal shows the held-out scores and prints where to find the training metrics CSV, the selected checkpoint, and the evaluation metrics and per-clip captions. For a short scored run, add `--epochs 1 --no-warmup`; unlike `--smoke`, this still runs validation scoring and held-out evaluation.
+
+### Caption your own audio
+
+Pass the experiment ID printed by training to use its validation-selected checkpoint:
+
+```sh
+uv run --no-sync -m tools.caption_audio --experiment EXPERIMENT_ID "path/to/audio.wav" --output outputs/my_captions.csv
+```
+
+The command prints one caption per input audio file. Omit `--output` if you do not need a CSV, or use `--checkpoint PATH` instead of `--experiment` to name a specific checkpoint. Captioning new audio uses the matching encoder weights even if training used an offline feature cache; it does not need Clotho files or Java.
+
+### Rerun held-out evaluation
+
 To rerun just the held-out evaluation, find the printed experiment UUID and open `outputs/experiments/EXPERIMENT_ID/checkpoints/selection.json`. The `checkpoint` field is relative to that experiment directory. Replace `EXPERIMENT_ID` and `SELECTED.ckpt` below with the UUID and selected filename, not `last.ckpt`:
 
 ```sh
