@@ -1,66 +1,62 @@
-exp_name: 'val_1' # baseline
-device: "cuda:0" # watch -n 0.5 nvidia-smi
+exp_name: 'val_1' # descriptive label; each new experiment gets a UUID
 seed: 42
 
 audio_args:
   sr: null # selected automatically: CLAP 48000 Hz; Dasheng/BEATs 16000 Hz
   max_duration_seconds: null # keep the full clip unless an explicit crop is requested
   random_crop: false # true requires online feature extraction
-  n_fft: 1024
-  hop_length: 320
   f_min: 50
   f_max: 14000
   n_mels: 64
-  mono: True
 
-  # Clotho paths are relative to the ASE-SDA folder and assume the data sits in ../data
-  # (development/, validation/, evaluation/ and the clotho_captions_*.csv files).
-  # Change them to absolute paths on the cluster if the data lives elsewhere.
-  # AudioCaps and WavCaps paths are only read when add_ac / add_wc are True in
-  # data_handling/captionmodule.py (both False by default).
-  train_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/train"
-  train_clotho_wav_path: "../data/development"
-  val_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/val"
-  val_clotho_wav_path: "../data/validation"
-  test_audiocaps_wav_path: "/home/feng/desktop/data/audio/audiocaps/test"
-  test_clotho_wav_path: "../data/evaluation"
+  # Relative Clotho paths are resolved from the ASE-SDA project root, not the shell cwd.
+  # The local layout is data/clotho/{development,validation,evaluation}/ plus
+  # data/clotho/clotho_captions_*.csv. Absolute cluster paths are also supported.
+  # AudioCaps and WavCaps paths are retained for direct use of the legacy
+  # dataset classes. Managed Clotho training never reads them.
+  train_audiocaps_wav_path: "data/audiocaps/train"
+  train_clotho_wav_path: "data/clotho/development"
+  val_audiocaps_wav_path: "data/audiocaps/val"
+  val_clotho_wav_path: "data/clotho/validation"
+  test_audiocaps_wav_path: "data/audiocaps/test"
+  test_clotho_wav_path: "data/clotho/evaluation"
 
-  train_wavcaps_wav_path: "/home/feng/desktop/data/audio/wavcaps/"
+  train_wavcaps_wav_path: "data/wavcaps"
 
-  train_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/train.csv"
-  train_clotho_csv_path: "../data/clotho_captions_development.csv"
-  val_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/val.csv"
-  val_clotho_csv_path: "../data/clotho_captions_validation.csv"
-  test_audiocaps_csv_path: "/home/feng/desktop/data/caption/audiocaps/test.csv"
-  test_clotho_csv_path: "../data/clotho_captions_evaluation.csv"
+  train_audiocaps_csv_path: "data/audiocaps/train.csv"
+  train_clotho_csv_path: "data/clotho/clotho_captions_development.csv"
+  val_audiocaps_csv_path: "data/audiocaps/val.csv"
+  val_clotho_csv_path: "data/clotho/clotho_captions_validation.csv"
+  test_audiocaps_csv_path: "data/audiocaps/test.csv"
+  test_clotho_csv_path: "data/clotho/clotho_captions_evaluation.csv"
 
-  train_wavcaps_json_path_as: "/home/feng/desktop/data/caption/wavcaps/as_final.json"
-  train_wavcaps_json_path_bbc: "/home/feng/desktop/data/caption/wavcaps/bbc_final.json"
-  train_wavcaps_json_path_fsd: "/home/feng/desktop/data/caption/wavcaps/fsd_final.json"
-  train_wavcaps_json_path_sb: "/home/feng/desktop/data/caption/wavcaps/sb_final.json"
+  train_wavcaps_json_path_as: "data/wavcaps/as_final.json"
+  train_wavcaps_json_path_bbc: "data/wavcaps/bbc_final.json"
+  train_wavcaps_json_path_fsd: "data/wavcaps/fsd_final.json"
+  train_wavcaps_json_path_sb: "data/wavcaps/sb_final.json"
 
 data_args:
-  dataset: "Clotho"
-  fn_train: True
   mixup: true         # paper's asymmetric mixup on the semantic branch input (training only)
   use_spec: true      # paper's spectrogram noise, added before the final projection (training only)
   spec_layout: freq_as_tokens   # freq_as_tokens (original code) | time_as_tokens
   batch_size: 8
   val_batch_size: 8
   num_workers: 8
-  total_size: 7464
 
 
 audio_encoder_args:
   model_arch: "dasheng" # clap | dasheng | beats
   model_name: null # selected from model_arch, or set a trusted local/HF model
-  pretrained: true
   freeze: true # freezes pretrained backbone; any width adapter remains trainable
-  checkpoint_path: null # required for beats (official pre-trained .pt)
-  revision: null # optional immutable Hugging Face revision
+  checkpoint_path: null # null uses the managed official BEATs checkpoint
+  checkpoint_sha256: null # set to verify an explicitly configured BEATs checkpoint
+  revision: null # null uses the pinned default; set an immutable revision for a custom Hub model
   backbone_batch_size: 16 # maximum windows per backbone call
   beats_window_seconds: null # optional BEATs memory limit; null uses the full clip
   cache_dir: null # persistent raw-backbone-feature cache when freeze is true
+  feature_mode: online # online | offline; offline never loads an audio backbone
+  offline_cache_root: outputs/audio_features # contains <encoder>/<split>.pt
+  offline_loading: mmap # mmap | preload (CPU memory)
 
 token_encoder_args:
   type: qformer             # qformer | bart (bart = paper-style self-attention semantic encoder)
@@ -71,31 +67,31 @@ token_encoder_args:
   use_audio_tokens: true    # qformer only: decoder sees [queries ; audio tokens]; false = queries only
 
 text_decoder_args:
-  name: "facebook/bart-base" # facebook/bart-base, llama
+  name: "facebook/bart-base"
+  revision: null # null pins the default facebook/bart-base revision
   pretrained: false # true
   hidden_size: 768
-  pad_token_id: 1
-  bos_token_id: 0
-  eos_token_id: 2
-  decoder_start_token_id: 2
 
 
 optim_args:
-  scheduler: "cosine"
   lr: !!float 4e-6
   qformer_lr: !!float 1e-4   # Q-Former and its queries start from random weights
-  warmup_steps: 6400
-  optimizer_name: "adamw"
-  betas: [0.9, 0.999]
+  betas: [0.9, 0.999] # AdamW Beta1, Beta2
   eps: !!float 1e-8
-  momentum: 0.9
-  gamma: 0.1
-  warmup_epochs: 2
-  step_epochs: 10
   weight_decay: !!float 1e-6
+  scheduler:
+    type: cosine # constant | cosine | step
+    interval: epoch # epoch | step (optimizer updates)
+    warmup:
+      enabled: true
+      duration: 2 # in the selected interval's units
+      start_factor: 0.3333333333333333 # fraction of each group's own base LR
+    min_lr: 0.0 # cosine only; alternatively set min_lr_factor for a proportional floor
+    # step only: use step_size and gamma instead of min_lr
 
 
 training:
   epochs: 100
-  clip_grad: 2
-  dropout: 0.2
+  early_stopping_patience: 10 # number of validation checks without SPIDEr improvement
+  accumulate_grad_batches: 1
+  gradient_clip_norm: 2.0 # global L2 norm; null disables clipping

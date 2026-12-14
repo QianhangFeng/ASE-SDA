@@ -1,5 +1,5 @@
 from data_handling.caption_dataset import AudioCaptionDataset, resample
-from data_handling.audio_preprocessing import AudioCollator
+from data_handling.audio_preprocessing import AudioCollator, OfflineAudioCollator
 from torch.utils.data import DistributedSampler, DataLoader
 import pytorch_lightning as pl
 
@@ -9,24 +9,38 @@ from data_handling.text_transform import text_preprocess
 import json
 from pathlib import Path
 
+from models.consolidated_features import ConsolidatedFeatureStore
 from models.encoder_specs import resolve_audio_args
+from models.feature_cache import OfflineFeatureStore
+from data_handling.data_paths import PROJECT_ROOT, resolve_clotho_paths
 
 class Data_iter(pl.LightningDataModule):
     def __init__(self, config: dict):
         super(Data_iter, self).__init__()
 
         self.config = config
-        self.audio_config = resolve_audio_args(config)
+        self.audio_config = resolve_clotho_paths(resolve_audio_args(config))
         self.config["audio_args"] = self.audio_config
-        self.collator = AudioCollator(self.config)
-        # The spectrogram noise is only used for training, so we make a second collator just
-        # for the training loader that also returns the specs. Validation keeps the plain one.
-        # (The encoder refactor had blocked use_spec here; we brought it back.)
-        self.train_collator = AudioCollator(
-            self.config, with_specs=config["data_args"].get("use_spec", False)
+        self.offline = config["audio_encoder_args"].get("feature_mode", "online") == "offline"
+        if self.offline:
+            if not config["audio_encoder_args"].get("freeze", True):
+                raise ValueError("Offline features require a frozen audio backbone.")
+            root = config["audio_encoder_args"].get("offline_cache_root")
+            if not root:
+                raise ValueError("audio_encoder_args.offline_cache_root is required in offline mode.")
+            self.store = ConsolidatedFeatureStore(root)
+            self.identity = OfflineFeatureStore.identity_from_config(config)
+            self.collator = OfflineAudioCollator(self.config)
+        else:
+            self.collator = AudioCollator(self.config)
+        # Spectrogram augmentation is an online-only training operation. Offline
+        # batches contain cached features and never access or process waveforms.
+        collator_type = OfflineAudioCollator if self.offline else AudioCollator
+        self.train_collator = collator_type(
+            self.config, with_specs=(not self.offline and config["data_args"].get("use_spec", False))
         )
 
-        self.fn_train=config['data_args']['fn_train']
+        self.fn_train = config["data_args"].get("fn_train", True)
 
         self.batch_size = config["data_args"]["batch_size"]
         self.num_workers = config["data_args"]["num_workers"]
@@ -34,14 +48,23 @@ class Data_iter(pl.LightningDataModule):
 
     def train_dataloader(self):
         dataset = Total_dataset(self.config, self.fn_train)
+        if self.offline:
+            dataset = CachedCaptionDataset(dataset, self.config, self.store,
+                                           self.identity, dataset.cache_splits)
         return self.get_train_dataloader(dataset)
   
     def val_dataloader(self):
-        dataset = AudioCaptionDataset(self.audio_config, 'Clotho', split='test')
+        dataset = AudioCaptionDataset(self.audio_config, 'Clotho', split='val')
+        if self.offline:
+            dataset = CachedCaptionDataset(dataset, self.config, self.store,
+                                           self.identity, ["validation"] * len(dataset))
         return self.get_test_dataloader(dataset)
     
     def test_dataloader(self):
         dataset = AudioCaptionDataset(self.audio_config, 'Clotho', split='test')
+        if self.offline:
+            dataset = CachedCaptionDataset(dataset, self.config, self.store,
+                                           self.identity, ["evaluation"] * len(dataset))
         return self.get_test_dataloader(dataset)
 
     def get_train_dataloader(self, data_set, is_distributed=False, num_tasks=0, global_rank=0):
@@ -81,73 +104,55 @@ class Data_iter(pl.LightningDataModule):
 add_ac = False
 add_wc = False
 
+
+def _project_path(value: str | Path) -> Path:
+    # Normalize without resolving the WAV on disk; offline data need not contain it.
+    return Path(os.path.normpath(PROJECT_ROOT / Path(value).expanduser()))
+
+
 class Total_dataset(Dataset):
     def __init__(self, config: dict, fn_train: bool = False):
         super(Total_dataset, self).__init__()
 
         self.train_dataset_list = []
-        audio_config = resolve_audio_args(config)
+        audio_config = resolve_clotho_paths(resolve_audio_args(config))
         self.expect_sr = audio_config['sr']
         self.max_duration_seconds = audio_config.get('max_duration_seconds')
         self.random_crop = audio_config.get('random_crop', False)
 
-        if fn_train:
-            if add_ac:
-                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
-                                                        'AudioCaps',
-                                                        split='train'))
-                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
-                                                        'AudioCaps',
-                                                        split='val'))
-                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
-                                                        'AudioCaps',
-                                                        split='test'))
-            if add_wc:
-                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
-                                                        'WavCaps',
-                                                        sub_set='AudioSet',
-                                                        split='train'))
-                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
-                                                        'WavCaps',
-                                                        sub_set='BBC',
-                                                        split='train'))
-                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
-                                                        'WavCaps',
-                                                        sub_set='FreeSound',
-                                                        split='train'))
-                self.train_dataset_list.append(AudioCaptionDataset(audio_config,
-                                                        'WavCaps',
-                                                        sub_set='SoundBible',
-                                                        split='train'))
-            
+        if fn_train and (add_ac or add_wc):
+            raise ValueError("Clotho training uses development only; auxiliary data is disabled.")
         self.train_dataset_list.append(AudioCaptionDataset(audio_config,
                                                 'Clotho',
                                                 split='train'))
-        self.train_dataset_list.append(AudioCaptionDataset(audio_config,
-                                                'Clotho',
-                                                split='val'))
         
 
         self.wav_paths = []
         self.captions = []
+        self.cache_splits = []
 
-        self.blacklist = set()
         blacklist_path = config["data_args"].get("blacklist_path")
         if blacklist_path is None:
-            blacklist_path = Path(__file__).resolve().parents[1] / "settings" / "blacklist.json"
-        with open(blacklist_path, 'r') as file:
-            self.blacklist = set(json.load(file))
+            blacklist_path = "settings/blacklist.json"
+        with _project_path(blacklist_path).open(encoding="utf-8") as file:
+            self.blacklist = {_project_path(entry) for entry in json.load(file)}
         
         count = 0
         for dataset in self.train_dataset_list:
             wavpaths = dataset.wav_paths
             captions = dataset.captions
             for wavpath, caption in zip(wavpaths, captions):
-                if wavpath in self.blacklist:
+                if _project_path(wavpath) in self.blacklist:
                     count += 1
                     continue
                 self.wav_paths.append(wavpath)
                 self.captions.append(caption)
+                if dataset.dataset != "Clotho" and config["audio_encoder_args"].get("feature_mode") == "offline":
+                    raise ValueError("Offline extraction currently supports the Clotho splits only.")
+                self.cache_splits.append(
+                    {"train": "development", "val": "validation", "test": "evaluation"}[dataset.split]
+                    if dataset.dataset == "Clotho" else dataset.split
+                )
 
         print(f'Data in blacklist: {count}')
         
@@ -173,9 +178,71 @@ class Total_dataset(Dataset):
         else:
             caption = text_preprocess(self.captions[index])
 
-        audio_name = wav_path.split("/")[-1]
+        audio_name = Path(wav_path).name
 
         return audio, caption, audio_name, len(audio)
+
+
+class CachedCaptionDataset(Dataset):
+    """Keep the original caption order and index consolidated audio by clip."""
+
+    def __init__(self, source, config, store, identity, splits):
+        self.source = source
+        self.splits = splits
+        encoder_args = config["audio_encoder_args"]
+        encoder = encoder_args["model_arch"]
+        if len(splits) != len(source.wav_paths) or len(set(splits)) != 1:
+            raise ValueError("Audio cache split mapping does not match the dataset.")
+        split = splits[0]
+        self.features = store.open(
+            encoder, split, identity, loading=encoder_args.get("offline_loading", "mmap"),
+            share_memory=config["data_args"]["num_workers"] > 0,
+        )
+        smoke_limit = config.get("training", {}).get("offline_smoke_unique_per_split")
+        selected = {}
+        self.indices = []
+        self.record_indices = []
+        for index, path in enumerate(source.wav_paths):
+            if path not in selected:
+                if smoke_limit is not None and len(selected) >= smoke_limit:
+                    continue
+                record_index = self.features.index_for(path)
+                if record_index is None:
+                    if smoke_limit is not None:
+                        continue
+                    raise FileNotFoundError(
+                        f"Missing audio {path!r} from consolidated offline {encoder} cache "
+                        f"({split}). Extract or migrate the complete split before training."
+                    )
+                selected[path] = record_index
+            self.indices.append(index)
+            self.record_indices.append(selected[path])
+        if not self.indices:
+            raise FileNotFoundError(f"No matching {encoder} features found for {split}.")
+
+        # Initialize the projection from archive geometry without a pretrained backbone.
+        width = self.features.feature_dim
+        frequency_patches = self.features.frequency_patches
+        if encoder_args.get("offline_feature_dim") not in (None, width):
+            raise ValueError("Cache feature dimensions differ across dataset splits.")
+        if encoder_args.get("offline_frequency_patches") not in (None, frequency_patches):
+            raise ValueError("Cache frequency geometry differs across dataset splits.")
+        encoder_args["offline_feature_dim"] = width
+        encoder_args["offline_frequency_patches"] = frequency_patches
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, index):
+        record = self.features[self.record_indices[index]]
+        index = self.indices[index]
+        path = self.source.wav_paths[index]
+        caption = self.source.captions[index]
+        if isinstance(caption, list):
+            caption = [text_preprocess(value) for value in caption]
+        else:
+            caption = text_preprocess(caption)
+        return record, caption, Path(path).name, record["features"].shape[0]
 
 def _get_sampler(dataset,
                  shuffle,

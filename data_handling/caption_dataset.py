@@ -2,14 +2,28 @@ import random
 import pandas as pd
 import os
 import torchaudio
+import soundfile as sf
+import torch
 from torch.utils.data import Dataset
 from data_handling.text_transform import text_preprocess
 import json
+from pathlib import Path
+
+from data_handling.data_paths import resolve_clotho_paths
 
 
 def resample(audio_path, expect_sr, random_crop=False, max_duration_seconds=None):
     """Load a mono waveform and resample it before measuring or cropping it."""
-    audio, source_sr = torchaudio.load(audio_path)
+    try:
+        audio, source_sr = torchaudio.load(audio_path)
+    except (ImportError, OSError, RuntimeError):
+        # Newer torchaudio delegates decoding to TorchCodec, which may be unable
+        # to find FFmpeg even for a WAV file. libsndfile can read it directly.
+        try:
+            samples, source_sr = sf.read(audio_path, dtype="float32", always_2d=True)
+        except Exception as exc:
+            raise RuntimeError(f"Could not load audio file {audio_path!r}") from exc
+        audio = torch.from_numpy(samples.T.copy())  # channels x samples, like torchaudio
     audio = audio.mean(dim=0)
     if source_sr != expect_sr:
         audio = torchaudio.functional.resample(audio, source_sr, expect_sr)
@@ -48,6 +62,10 @@ class AudioCaptionDataset(Dataset):
 
         self.dataset = dataset
         self.split = split
+        if split not in ("train", "val", "test"):
+            raise ValueError(f"Unknown dataset split: {split!r}")
+        if dataset == "Clotho":
+            audio_config = resolve_clotho_paths(audio_config)
         self.expect_sr = audio_config['sr']
         self.max_duration_seconds = audio_config.get('max_duration_seconds')
         self.random_crop = audio_config.get('random_crop', False) and split == 'train'
@@ -106,12 +124,12 @@ class AudioCaptionDataset(Dataset):
                 tmp = []
                 for i in range(0, self.num_captions_per_audio):
                     tmp.append(self.cache['caption_{}'.format(i + 1)][j])
-                if self.split == 'train' or self.split == 'val':
+                if self.split == 'train':
                     self.captions += tmp
                 else:
                     self.captions.append(tmp)
             
-            if self.split == 'train' or self.split == 'val':
+            if self.split == 'train':
                 wav_tmp_paths = []
                 for j in range(len(self.wav_paths)):
                     for i in range(0, self.num_captions_per_audio):
@@ -140,6 +158,6 @@ class AudioCaptionDataset(Dataset):
         else:
             caption = text_preprocess(self.captions[index])
 
-        audio_name = wav_path.split("/")[-1]
+        audio_name = Path(wav_path).name
 
         return audio, caption, audio_name, len(audio)

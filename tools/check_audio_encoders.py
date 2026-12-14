@@ -14,13 +14,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoder", choices=tuple(ENCODER_SPECS), required=True)
     parser.add_argument("--model-name", help="Trusted Hugging Face id or local model directory")
-    parser.add_argument("--beats-checkpoint", help="Official pre-trained BEATs .pt checkpoint")
+    parser.add_argument("--revision", help="Override the Hugging Face revision")
+    parser.add_argument("--beats-checkpoint", help="Override the managed BEATs checkpoint")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
     config = AudioEncoderConfig(
         model_arch=args.encoder,
         model_name=args.model_name,
+        revision=args.revision,
         checkpoint_path=args.beats_checkpoint,
     )
     model = AudioEncoderModel(config).to(args.device).eval()
@@ -28,7 +30,7 @@ def main():
     preprocessing_config = {
         "audio_args": {"sr": sample_rate},
         "audio_encoder_args": {
-            "model_arch": args.encoder, "model_name": config.model_name,
+            "model_arch": args.encoder, "model_name": config.model_name, "revision": config.revision,
         },
     }
     collator = AudioCollator(preprocessing_config)

@@ -1,6 +1,8 @@
 """Offline tests for waveform resampling, cropping, and collation."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 try:
@@ -9,7 +11,7 @@ try:
     import data_handling.caption_dataset as caption_dataset
     from data_handling.audio_preprocessing import AudioCollator
 except ModuleNotFoundError as exc:
-    if exc.name not in {"torch", "torchaudio", "pandas", "numpy"}:
+    if exc.name not in {"torch", "torchaudio", "soundfile", "pandas", "numpy"}:
         raise
     torch = None
 
@@ -27,6 +29,21 @@ if torch is not None:
 
 @unittest.skipIf(torch is None, "PyTorch, Torchaudio, and Pandas are required")
 class AudioPreprocessingTests(unittest.TestCase):
+    def test_soundfile_fallback_loads_stereo_wav_when_torchaudio_fails(self):
+        frames = torch.tensor([
+            [0.25, 0.5],
+            [-0.25, 0.75],
+            [0.5, -0.5],
+        ])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "stereo.wav"
+            caption_dataset.sf.write(path, frames.numpy(), 8000, subtype="FLOAT")
+            with patch.object(caption_dataset.torchaudio, "load",
+                              side_effect=RuntimeError("TorchCodec cannot load FFmpeg")):
+                result = caption_dataset.resample(path, expect_sr=8000)
+
+        torch.testing.assert_close(result, frames.mean(dim=1))
+
     def test_resample_converts_mono_audio_to_target_sample_count(self):
         stereo = torch.stack((torch.arange(8, dtype=torch.float32),
                               torch.arange(8, dtype=torch.float32) + 8))

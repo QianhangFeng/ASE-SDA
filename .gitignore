@@ -6,5 +6,43 @@ __pycache__/
 *.pyc
 *.out
 .venv/
+.uv-cache/
+# Resumable Clotho setup and extraction state
+/data/clotho/*.part
+/data/clotho/*.lock
+/data/clotho/.clotho-*
 # scratch files from eval_metrics.py (left behind when scoring crashes)
 tmp/
+
+# Audio files
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.aac
+*.ogg
+*.oga
+*.opus
+*.wma
+*.aif
+*.aiff
+*.au
+*.caf
+*.amr
+*.3gp
+*.webm
+
+# Archives / compressed files
+*.zip
+*.tar
+*.gz
+*.tgz
+*.bz2
+*.tbz
+*.tbz2
+*.xz
+*.txz
+*.7z
+*.rar
+*.zst
+*.cab

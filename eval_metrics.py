@@ -4,15 +4,12 @@ from pathlib import Path
 import json
 import csv
 from typing import Dict, List, Union, Tuple, Any
-import random
-from datetime import datetime
 
-from coco_caption.pycocotools.coco import COCO
-from coco_caption.pycocoevalcap.eval import COCOEvalCap
+from tools.coco_caption_scorers import score_captions, verify_evaluation_environment
 
 __author__ = 'Samuel Lipping -- Tampere University'
 __docformat__ = 'reStructuredText'
-__all__ = ['evaluate_metrics']
+__all__ = ['evaluate_metrics', 'verify_evaluation_environment']
 
 
 def write_json(data: Union[List[Dict[str, Any]], Dict[str, Any]],
@@ -25,7 +22,7 @@ def write_json(data: Union[List[Dict[str, Any]], Dict[str, Any]],
     :param path: Path to the output file
     :type path: Path
     """
-    with path.open("w") as f:
+    with path.open("w", encoding="utf-8") as f:
         json.dump(data, f)
 
 
@@ -102,20 +99,17 @@ def evaluate_metrics_from_files(pred_file: Union[Path, str],
     :return: Tuple with metrics for the whole dataset and per-file metrics
     :rtype: tuple[dict[str, float], dict[int, dict[str, float]]]
     """
-    # Load annotations from files
-    coco = COCO(str(ref_file))
-    cocoRes = coco.loadRes(str(pred_file))
-
-    # Create evaluation object and evaluate metrics
-    cocoEval = COCOEvalCap(coco, cocoRes)
-    cocoEval.params['audio_id'] = cocoRes.getAudioIds()
-    cocoEval.evaluate(verbose=False)
-
-    # Make dict from metrics
-    metrics = dict(
-        (m, s) for m, s in cocoEval.eval.items()
+    predictions = json.loads(Path(pred_file).read_text(encoding="utf-8"))
+    references = json.loads(Path(ref_file).read_text(encoding="utf-8"))
+    captions = {}
+    for row in references["annotations"]:
+        captions.setdefault(row["audio_id"], []).append(row["caption"])
+    ids = [row["audio_id"] for row in predictions]
+    return evaluate_metrics_from_lists(
+        [row["caption"] for row in predictions],
+        [captions.get(audio_id, []) for audio_id in ids],
+        ids,
     )
-    return metrics, cocoEval.audioToEval
 
 
 def evaluate_metrics_from_lists(predictions: List[str],
@@ -133,42 +127,16 @@ def evaluate_metrics_from_lists(predictions: List[str],
     :return: Tuple with metrics for the whole dataset and per-file metrics
     :rtype: tuple[dict[str, float], dict[int, dict[str, float]]]
     """
-    assert(len(predictions) == len(ground_truths))
-    assert(all([len(i) == 5 for i in ground_truths]))
-
-    # Running int for id if not given
+    if not predictions or len(predictions) != len(ground_truths):
+        raise ValueError("Caption scoring requires matching, non-empty predictions and references.")
+    if any(not refs for refs in ground_truths):
+        raise ValueError("Caption scoring requires at least one reference per audio sample.")
     if ids is None:
         ids = range(len(predictions))
-
-    # Captions need to be in format
-    # [{
-    #     "audio_id": : int,
-    #     "caption"  : str
-    # ]},
-    # as per the COCO results format.
-    pred, ref = reformat_to_coco(predictions, ground_truths, ids)
-
-    # Write temporary files for the metric evaluation
-    tmp_dir = Path('tmp')
-
-    if not tmp_dir.is_dir():
-        tmp_dir.mkdir()
-
-    unique_id = f'{random.randint(0, 1000000)}_{datetime.now()}'
-
-    ref_file = tmp_dir.joinpath(f'{unique_id}_ref.json')
-    pred_file = tmp_dir.joinpath(f'{unique_id}_pred.json')
-
-    write_json(ref, ref_file)
-    write_json(pred, pred_file)
-
-    metrics, per_file_metrics = evaluate_metrics_from_files(pred_file, ref_file)
-
-    # Delete temporary files
-    ref_file.unlink()
-    pred_file.unlink()
-
-    return metrics, per_file_metrics
+    if len(ids) != len(predictions) or len(set(ids)) != len(ids):
+        raise ValueError("Caption scoring requires one unique ID per audio sample.")
+    hypotheses = [caption[0] if isinstance(caption, list) else caption for caption in predictions]
+    return score_captions(hypotheses, ground_truths, ids)
 
 
 def check_and_read_csv(path: Union[str, Path, List[Dict[str, str]]]) \
@@ -185,7 +153,7 @@ def check_and_read_csv(path: Union[str, Path, List[Dict[str, str]]]) \
         if isinstance(path, str):
             path = Path(path)
 
-        with path.open('r') as f:
+        with path.open('r', encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f, dialect='unix')
 
             result = [row for row in reader]
@@ -261,11 +229,8 @@ def evaluate_metrics(prediction_file: Union[str, Path, List[Dict[str, str]]],
              values the value of the score for the corresponding file.
     :rtype: dict[str, dict[str, float|dict[str, float]]
     """
-    prediction_file = check_and_read_csv(prediction_file)
+    prediction_file = sorted(check_and_read_csv(prediction_file), key=lambda row: row['file_name'])
     reference_file = check_and_read_csv(reference_file)
-
-    prediction_file.sort(key=lambda the_row: the_row['file_name'])
-    reference_file.sort(key=lambda the_row: the_row['file_name'])
 
     # Make reference file contents indexable by file name
     reference_dict = {}
@@ -274,11 +239,11 @@ def evaluate_metrics(prediction_file: Union[str, Path, List[Dict[str, str]]],
 
     # Make sure that all the files in the prediction file exist also in the reference file
     file_names = [row['file_name'] for row in prediction_file]
-    assert(
-        all(
-            file_name in reference_dict for file_name in file_names
-        )
-    )
+    if len(set(file_names)) != len(file_names):
+        raise ValueError("Caption predictions contain duplicate audio file names.")
+    missing = [name for name in file_names if name not in reference_dict]
+    if missing:
+        raise ValueError(f"No caption references for {missing[0]!r} ({len(missing)} audio files missing).")
 
     predictions = []
     ground_truths = []

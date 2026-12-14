@@ -4,54 +4,48 @@
 # @E-mail  : x.mei@surrey.ac.uk
 
 
-import os
 import argparse
-import torch
-import time
-import wandb
-from pprint import PrettyPrinter
-import torch
-import platform
-import argparse
-from ruamel.yaml import YAML
-from loguru import logger
-from warmup_scheduler import GradualWarmupScheduler
-from data_handling.datamodule import AudioCaptionDataModule
-# model
-from models.bart_captioning import BartCaptionModel
-from models.bert_captioning import BertCaptionModel
-
-from tools.optim_utils import get_optimizer, cosine_lr, step_lr
-from tools.utils import setup_seed, set_logger
-
-from tools.schedulers import CosDecayScheduler
-
-# validate
-from pretrain import validate as val_fun, train 
-from new_pretrain import validate as new_val_fun
-
-from tools.schedulers import CosDecayScheduler
-
-from tqdm import tqdm
-
-from models.convnext.src.audioset_convnext_inf.utils.utilities import read_audioset_label_tags
-
-import numpy as np
 import json
+import os
+import platform
+from pathlib import Path
 
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
+from data_handling.data_paths import PROJECT_ROOT
+
 
 def main():
-    parser = argparse.ArgumentParser(description="Settings.")
-    parser.add_argument("-c", "--config", default="settings/settings.yaml", type=str,
-                        help="Name of the setting file.")
-    
-    # parser.add_argument("-n", "--name", default="auto", type=str,
-    #                 help="Name of the setting file.")
-
+    parser = argparse.ArgumentParser(
+        description="Historical WavCaps label-tagging experiment (requires the original model and data modules)."
+    )
+    parser.add_argument("-c", "--config", default=PROJECT_ROOT / "settings/settings.yaml", type=Path,
+                        help="Path to a compatible legacy YAML configuration.")
+    parser.add_argument("--label-index", required=True, type=Path, help="AudioSet class-label index CSV.")
+    parser.add_argument("--predictions", required=True, type=Path, help="Input caption predictions JSON.")
+    parser.add_argument("--output", required=True, type=Path, help="Output JSON with predicted labels.")
     args = parser.parse_args()
 
-    with open(args.config, "r") as f:
+    try:
+        from data_handling.datamodule import AudioCaptionDataModule
+        from models.bart_captioning import BartCaptionModel
+        from models.convnext.src.audioset_convnext_inf.utils.utilities import read_audioset_label_tags
+    except ModuleNotFoundError as exc:
+        parser.error(
+            f"Legacy dependency {exc.name!r} is unavailable. Restore the original WavCaps "
+            "model/data code and its dependencies to run this historical experiment. "
+            "For the supported Clotho workflow, see SETUP.md."
+        )
+
+    import numpy as np
+    import torch
+    from loguru import logger
+    from ruamel.yaml import YAML
+    from tqdm import tqdm
+
+    from tools.utils import setup_seed, set_logger
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+    with args.config.open(encoding="utf-8") as f:
         yaml = YAML(typ="safe", pure=True)
         config = yaml.load(f)
 
@@ -75,13 +69,13 @@ def main():
     main_logger = logger.bind(indent=1)
 
     # set up model
-    device, device_name = (config["device"],
+    device, device_name = (config.get("device", "cuda:0"),
                            torch.cuda.get_device_name(torch.cuda.current_device())) \
         if torch.cuda.is_available() else ("cpu", platform.processor())
     main_logger.info(f"Process on {device_name}, at {device}")
 
     # data loading
-    datamodule = AudioCaptionDataModule(config, config["data_args"]["dataset"])
+    datamodule = AudioCaptionDataModule(config, config["data_args"].get("dataset", "Clotho"))
     train_loader = datamodule.train_dataloader(is_distributed=False)
     val_loader = datamodule.val_dataloader()
     test_loader = datamodule.test_dataloader()
@@ -92,17 +86,14 @@ def main():
     model.eval()
 
     audio_list = []
-
-
-
-    for i, batch_data in tqdm(enumerate(test_loader), total=len(test_loader)):
+    _, ix_to_lb, _, _ = read_audioset_label_tags(str(args.label_index))
+    for batch_data in tqdm(test_loader, total=len(test_loader)):
         
         audios, caption_dict, audio_names, audio_ids = batch_data
         tmp_dict = {"audio_name": audio_names[0]}
         audios = audios.to(device)
         output = encoder(audios)
         probs = output["clipwise_output"]
-        lb_to_ix, ix_to_lb, id_to_ix, ix_to_id = read_audioset_label_tags("/home/feng/desktop/WavCaps-master/captioning/outputs/val/class_labels_indices.csv")
         threshold = 0.25
         sample_labels = np.where(probs[0].clone().detach().cpu() > threshold)[0]
 
@@ -113,7 +104,7 @@ def main():
         audio_list.append(tmp_dict)
 
     
-    with open("/home/feng/desktop/WavCaps-master/captioning/outputs/val/test_beam_3.json", "r") as fcc_file:
+    with args.predictions.open(encoding="utf-8") as fcc_file:
         meta = json.load(fcc_file)
 
         names_meta = [data["audio_name"] for data in meta]
@@ -128,8 +119,9 @@ def main():
                     tmp[k] = audio_list[i][k]
             meta[index]["pred_labels"] = tmp
         
-        with open(os.path.join("/home/feng/desktop/WavCaps-master/captioning/outputs/val", "test_meta_beam_3.json"),"w") as f:
-            json.dump(meta,f)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open("w", encoding="utf-8") as f:
+            json.dump(meta, f)
 
 
 if __name__ == "__main__":

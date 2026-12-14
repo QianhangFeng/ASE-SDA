@@ -76,18 +76,19 @@ class BackendAdapterTests(unittest.TestCase):
         adapter = self.adapter_without_weights(ClapBackend)
         grouped = torch.arange(24, dtype=torch.float32).reshape(2, 1, 2, 6)
         adapter.backbone = FakeClapModel(grouped)
-        adapter.feature_dim = 4
+        adapter.feature_dim = 1
+        adapter.frequency_patches = 4
 
         features, lengths = adapter(
             {"input_features": torch.zeros(2, 1)}, valid_units=[4, 2], window_size=4
         )
 
-        self.assertEqual(tuple(features.shape), (2, 3, 4))
-        self.assertEqual(lengths, [3, 2])
+        self.assertEqual(tuple(features.shape), (2, 12, 1))
+        self.assertEqual(lengths, [12, 8])
         torch.testing.assert_close(features, torch.tensor([
-            [[0, 6, 3, 9], [1, 7, 4, 10], [2, 8, 5, 11]],
-            [[12, 18, 15, 21], [13, 19, 16, 22], [14, 20, 17, 23]],
-        ], dtype=torch.float32))
+            [0, 6, 3, 9, 1, 7, 4, 10, 2, 8, 5, 11],
+            [12, 18, 15, 21, 13, 19, 16, 22, 14, 20, 17, 23],
+        ], dtype=torch.float32).unsqueeze(-1))
         self.assertIn("input_features", adapter.backbone.received_inputs)
 
         adapter.backbone.output = grouped[..., :5]
