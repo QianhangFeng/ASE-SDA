@@ -4,7 +4,7 @@ This project trains an audio captioner on Clotho with one of three pretrained au
 
 ## 1. Clone and install
 
-Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), and, for GPU runs, an NVIDIA driver compatible with CUDA 12.8. The lock targets CPython 3.12 on Windows x86-64 and glibc Linux x86-64. Check [system requirements, storage, and verification status](./SETUP.md) before starting.
+Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), and, for GPU runs, an NVIDIA driver compatible with CUDA 12.8. The lock targets CPython 3.12 on Windows x86-64 and glibc Linux x86-64. Check [system requirements, storage, and verification status](./docs/SETUP.md) before starting.
 
 ```sh
 git clone https://github.com/charinim/ASE-SDA.git
@@ -27,16 +27,16 @@ Setup downloads and extracts Clotho v2.1 WAVs for development, validation, and e
 
 ## 3. Build and check all offline features
 
-If this checkout already holds the pre-pinning Clotho archives, [check whether they can be migrated](./ENCODER_MIGRATION.md#audited-pre-pinning-clotho-archives) before running extraction. A migrated cache lives in a separate root; pass that path as `--offline-cache-root` when training.
+If this checkout already holds the pre-pinning Clotho archives, [check whether they can be migrated](./docs/ENCODER_MIGRATION.md#audited-pre-pinning-clotho-archives) before running extraction. A migrated cache lives in a separate root; pass that path as `--offline-cache-root` when training.
 
 ```sh
 uv run --no-sync -m tools.cache_audio_features --cache-dir outputs/audio_features --storage-dtype fp32
 uv run --no-sync -m tools.cache_audio_features --cache-dir outputs/audio_features --storage-dtype fp32 --check --check-crc
 ```
 
-These commands build and check nine consolidated archives: three encoders × three splits. Verification checks clip coverage, extraction identity, and precision; `--check-crc` also reads and checks the CRC of every archive member. The [directory layout](./SETUP.md#expected-directory-layout) shows the outputs.
+These commands build and check nine consolidated archives: three encoders × three splits. Verification checks clip coverage, extraction identity, and precision; `--check-crc` also reads and checks the CRC of every archive member. The [directory layout](./docs/SETUP.md#expected-directory-layout) shows the outputs.
 
-If you only need one encoder, add `--encoder dasheng` (or `clap` or `beats`) to both resource commands and both feature commands. This still prepares all Clotho splits and the scoring stack. For cache formats, custom encoders, and migration, see [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md).
+If you only need one encoder, add `--encoder dasheng` (or `clap` or `beats`) to both resource commands and both feature commands. This still prepares all Clotho splits and the scoring stack. For cache formats, custom encoders, and migration, see [ENCODER_MIGRATION.md](./docs/ENCODER_MIGRATION.md).
 
 ## 4. Train and evaluate
 
@@ -66,7 +66,7 @@ To rerun just the held-out evaluation, find the printed experiment UUID and open
 uv run --no-sync lightningTrain.py --mode evaluate --checkpoint "outputs/experiments/EXPERIMENT_ID/checkpoints/SELECTED.ckpt"
 ```
 
-This creates a new evaluation run under the same experiment. New runs recreate the pipeline, not historical logs, checkpoints, or scores. Keep the whole experiment directory if you need to resume or reevaluate it later. See [SETUP.md](./SETUP.md#what-can-be-reconstructed) for reproducibility limits and [checkpoint handling](./SETUP.md#experiments-and-checkpoints).
+This creates a new evaluation run under the same experiment. New runs recreate the pipeline, not historical logs, checkpoints, or scores. Keep the whole experiment directory if you need to resume or reevaluate it later. See [SETUP.md](./docs/SETUP.md#what-can-be-reconstructed) for reproducibility limits and [checkpoint handling](./docs/SETUP.md#experiments-and-checkpoints).
 
 ## Configure training
 
@@ -92,3 +92,12 @@ scheduler:
 The default is two epochs of linear warmup starting at one third of each group's base LR, then cosine annealing toward zero over the remainder of the 100-epoch budget. `training.gradient_clip_norm: 2.0` caps the gradient norm before optimizer updates; set it to `null` to disable clipping. `training.accumulate_grad_batches` defaults to `1`; increasing it collects multiple microbatches before each optimizer update.
 
 The experiment records its resolved configuration and effective optimizer and scheduler settings. The training CSV records the actual `lr/qformer` and `lr/downstream` values for the groups present. Use `--checkpoint` to resume with the saved optimizer, scheduler, and training progress. Use `--init-weights` to start a new experiment from compatible weights with a new optimization configuration.
+
+## Documentation
+
+More detail lives in [docs/](./docs):
+
+- [SETUP.md](./docs/SETUP.md): system requirements, storage, directory layout, and reproducibility limits.
+- [ENCODER_MIGRATION.md](./docs/ENCODER_MIGRATION.md): how the three encoders produce tokens, the offline feature cache format, and cache migration.
+- [OFFLINE_FEATURE_BENCHMARK.md](./docs/OFFLINE_FEATURE_BENCHMARK.md): speed and memory comparison of the offline feature loaders.
+- [TRAINING_PIPELINE_AUDIT.md](./docs/TRAINING_PIPELINE_AUDIT.md): historical audit of the training pipeline refactor.

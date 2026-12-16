@@ -1,6 +1,6 @@
 # Reproducibility and platform setup
 
-Start with the [README reconstruction workflow](./README.md). Run commands from the repository root unless noted otherwise.
+Start with the [README reconstruction workflow](../README.md). Run commands from the repository root unless noted otherwise.
 
 ## Python, GPU, and system prerequisites
 
@@ -8,7 +8,7 @@ Start with the [README reconstruction workflow](./README.md). Run commands from 
 - For GPU runs, use a CUDA-compatible NVIDIA GPU and a driver that supports CUDA 12.8. A practical baseline is the [CUDA 12.8 Update 1 driver](https://docs.nvidia.com/cuda/archive/12.8.1/cuda-toolkit-release-notes/index.html): **572.61+ on Windows / 570.124.06+ on Linux**. Check `nvidia-smi`; upgrade for newer GPU models when required. The tested Windows PyTorch build reports SM 75, 80, 86, 90, 100, and 120. No standalone CUDA toolkit or compiler is needed for the documented workflow; CUDA userspace dependencies come with the locked PyTorch distributions. CPU diagnostics can use `--device cpu` for feature extraction without an NVIDIA driver; this lock still installs the CUDA builds, not a separate CPU-only distribution.
 - SoundFile's target wheels bundle libsndfile for Clotho WAV decoding. External FFmpeg shared libraries are optional for TorchCodec media decoding, not required for the Clotho WAV fallback.
 - Windows dataset extraction uses inbox `tar.exe` (libarchive, with .7z support). On Linux setup uses `bsdtar` if present, otherwise it acquires official standalone 7-Zip 25.01 for x86-64 and verifies the GitHub release asset's SHA-256. GNU tar alone cannot read .7z. If the 7-Zip release is blocked, make `bsdtar` available (for example, install `libarchive-tools` on Debian/Ubuntu).
-- The SLURM scripts in [hpc/](./hpc) are optional Linux cluster examples. Sync the repository environment before submission and ensure `uv`, the project, and resource directories are accessible on compute nodes. If your site requires an account or partition, pass it to `sbatch`.
+- The SLURM scripts in [hpc/](../hpc) are optional Linux cluster examples. Sync the repository environment before submission and ensure `uv`, the project, and resource directories are accessible on compute nodes. If your site requires an account or partition, pass it to `sbatch`.
 
 Setup requires access to the upstream sources below and their download endpoints. Default setup does not require pre-populated package or model caches, a custom `PYTHONPATH`, or a separately installed Java. Leave external-resource and Java overrides unset for the managed defaults.
 
@@ -61,9 +61,9 @@ PTB tokenizer and METEOR's JAR and paraphrase table live in `pycocoevalcap` in t
 
 | Resource | Origin and storage |
 | --- | --- |
-| Clotho captions, training YAML, text tokenizer, default BART config | Tracked in Git ([data/clotho/](./data/clotho), [settings/](./settings)). BART starts from scratch using the checked-in [facebook/bart-base configuration at aadd2ab0](https://huggingface.co/facebook/bart-base/tree/aadd2ab0ae0c8268c7c9693540e9904811f36177) and local tokenizer. Pretrained BART is an optional configuration; Transformers then loads model and tokenizer from the pinned default revision or the explicitly configured source. |
+| Clotho captions, training YAML, text tokenizer, default BART config | Tracked in Git ([data/clotho/](../data/clotho), [settings/](../settings)). BART starts from scratch using the checked-in [facebook/bart-base configuration at aadd2ab0](https://huggingface.co/facebook/bart-base/tree/aadd2ab0ae0c8268c7c9693540e9904811f36177) and local tokenizer. Pretrained BART is an optional configuration; Transformers then loads model and tokenizer from the pinned default revision or the explicitly configured source. |
 | Clotho v2.1 WAVs | The development, validation, and evaluation archives download from [Zenodo record 4783391](https://zenodo.org/records/4783391). Each extracts to `data/clotho/<split>/*.wav`. Clotho metadata CSVs and other release splits are not used by this project. |
-| Dasheng, CLAP, BEATs | Dasheng and CLAP come from pinned Hugging Face revisions. BEATs weights come from Microsoft's published checkpoint; UniLM Python sources use upstream URLs on `master` but are pinned by size and SHA-256. [The encoder manifest](./models/pretrained_resources.py) gives exact URLs, paths, and checksums. If a publisher moves or changes a required file, obtain the exact matching bytes from a mirror or backup and run the resource check. See [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md) for encoder-specific details. |
+| Dasheng, CLAP, BEATs | Dasheng and CLAP come from pinned Hugging Face revisions. BEATs weights come from Microsoft's published checkpoint; UniLM Python sources use upstream URLs on `master` but are pinned by size and SHA-256. [The encoder manifest](../models/pretrained_resources.py) gives exact URLs, paths, and checksums. If a publisher moves or changes a required file, obtain the exact matching bytes from a mirror or backup and run the resource check. See [ENCODER_MIGRATION.md](./ENCODER_MIGRATION.md) for encoder-specific details. |
 | Caption scorer runtime | The lock installs `pycocoevalcap==1.2`. Setup adds Java and the missing SPICE assets under `outputs/evaluation_dependencies/`. See below. |
 | Offline features, run logs and checkpoints | Generated under `outputs/`, ignored by Git. Default feature path: `outputs/audio_features/<encoder>/<split>.pt`. Back up experiment directories if you need to retain results or resume training. |
 
@@ -111,7 +111,7 @@ The entry point uses one Lightning device; it does not shard corpus scoring or m
 
 If you are reusing an older checkout and its cache fails verification, use the [audited migration](./ENCODER_MIGRATION.md#audited-pre-pinning-clotho-archives) only when its historical provenance matches. Otherwise, rebuild the affected splits into a new `--cache-dir` rather than relabeling their features. Use the same cache root for verification and for `--offline-cache-root` when training.
 
-Replace the placeholders below with the printed experiment ID and, where used, the filename from `checkpoints/selection.json`. The [README](./README.md#4-train-and-evaluate) gives the standalone held-out evaluation command.
+Replace the placeholders below with the printed experiment ID and, where used, the filename from `checkpoints/selection.json`. The [README](../README.md#4-train-and-evaluate) gives the standalone held-out evaluation command.
 
 ```sh
 uv run --no-sync lightningTrain.py --checkpoint "outputs/experiments/EXPERIMENT_ID/checkpoints/last.ckpt" --epochs 120
@@ -119,7 +119,7 @@ uv run --no-sync lightningTrain.py --init-weights "outputs/experiments/EXPERIMEN
 uv run --no-sync lightningTrain.py --mode validate --checkpoint "outputs/experiments/EXPERIMENT_ID/checkpoints/SELECTED.ckpt"
 ```
 
-For a fresh run, use the [default settings](./settings/settings.yaml) or pass a custom YAML with `--config`. The experiment saves the resolved `config.yaml` and records the effective AdamW and scheduler settings in `metadata.json`. Each training invocation also saves its own configuration and metadata. Its `csv/metrics.csv` logs the actual per-group learning rates during training, including warmup and decay. See the [training configuration guide](./README.md#configure-training) for available strategies and gradient clipping.
+For a fresh run, use the [default settings](../settings/settings.yaml) or pass a custom YAML with `--config`. The experiment saves the resolved `config.yaml` and records the effective AdamW and scheduler settings in `metadata.json`. Each training invocation also saves its own configuration and metadata. Its `csv/metrics.csv` logs the actual per-group learning rates during training, including warmup and decay. See the [training configuration guide](../README.md#configure-training) for available strategies and gradient clipping.
 
 Resuming with `--checkpoint` keeps the same experiment and restores optimizer, scheduler, and training progress from the checkpoint. The saved run configuration governs optimization, gradient accumulation, and gradient clipping; use `--init-weights` instead to apply new settings in a new experiment with compatible non-encoder tensors. `--epochs` changes the total training budget, not the scheduler horizon restored from the checkpoint. If training continues beyond the original cosine annealing horizon, the learning rate stays at its configured floor.
 

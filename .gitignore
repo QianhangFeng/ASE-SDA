@@ -46,3 +46,6 @@ tmp/
 *.rar
 *.zst
 *.cab
+
+# macOS folder metadata
+.DS_Store

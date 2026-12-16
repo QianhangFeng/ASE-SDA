@@ -70,7 +70,7 @@ Setup can select one or more encoders with repeated `--encoder`.
 | BEATs | [Microsoft UniLM BEATs](https://github.com/microsoft/unilm/tree/master/beats): verified `BEATs.py`, `backbone.py`, and `modules.py` under `pretrained_models/unilm/beats/`; pretrained `pretrained_models/BEATs_iter3_plus_AS2M.pt` (not the classifier checkpoint). Its architecture config is inside the checkpoint. There is no extra frontend download or `PYTHONPATH` setting. | PyTorch, TorchAudio, NumPy |
 
 The SHA-256s, exact paths, and acquisition URLs are in
-[the encoder manifest](./models/pretrained_resources.py). BEATs source is
+[the encoder manifest](../models/pretrained_resources.py). BEATs source is
 pinned by file contents: a change to the upstream source URL cannot silently
 change the imported model. If direct access is blocked, obtain the exact
 listed files from their publishers, place them at the manifest paths, and run
@@ -201,7 +201,7 @@ backup; its tensors differ.
 
 ## Train and validate from cached features
 
-Set `audio_encoder_args.feature_mode: offline` and `audio_encoder_args.offline_cache_root` in [settings.yaml](./settings/settings.yaml), or use CLI overrides. Encoder, model ID/revision, BEATs checkpoint identity, sample rate, window policy, and duration cap must match extraction. Missing or incompatible files fail loudly instead of silently encoding online. Training reads **development** cache only; validation/selection reads **validation** cache only; final evaluation reads **evaluation** cache only after validation has selected the best checkpoint. Cache all three splits for a full experiment.
+Set `audio_encoder_args.feature_mode: offline` and `audio_encoder_args.offline_cache_root` in [settings.yaml](../settings/settings.yaml), or use CLI overrides. Encoder, model ID/revision, BEATs checkpoint identity, sample rate, window policy, and duration cap must match extraction. Missing or incompatible files fail loudly instead of silently encoding online. Training reads **development** cache only; validation/selection reads **validation** cache only; final evaluation reads **evaluation** cache only after validation has selected the best checkpoint. Cache all three splits for a full experiment.
 
 Select `audio_encoder_args.offline_loading: mmap` (default), or pass
 `--offline-loading preload` for eager CPU storage. Spawned mmap workers open
